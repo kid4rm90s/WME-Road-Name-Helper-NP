@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.07.02.06
+// @version         2026.07.02.07
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -27,6 +27,7 @@ Version 2026.07.02.06:
 <strong>New Features & Fixes:</strong><br>
 - Added color picker to change the highlight color<br>
 - Highlight layer now syncs with the Roads layer visibility<br>
+- Disabled "Preview Alt Names" checkbox for countries that don't support it<br>
 - Bug fix for Portugal Abbreviation data<br>
 - Various bug fixes and improvements.<br>
 `;
@@ -79,6 +80,7 @@ Version 2026.07.02.06:
   let eventSubscriptions = [];
   let previewEnabled = localStorage.getItem('wme-rnh-preview-enabled') === 'true';
   let previewAltNamesEnabled = localStorage.getItem('wme-rnh-preview-alt-names-enabled') === 'true';
+  let wmernh_checkAltNamesDefault = true; // Will be set per-country from sheet
   let roadsLayerVisible = true;
 
   // Cached UI elements
@@ -412,13 +414,15 @@ Version 2026.07.02.06:
     try {
       const countryRows = await fetchSheetRows('Countries');
       console.log(`[WMERNH] Countries sheet has ${countryRows.length} entries:`, countryRows.map(r => r[0]).join(', '));
-      // Columns: Country Code | Sheet Name | (other columns)
+      // Columns: Country Code | Sheet Name | Country Name | Active | Alt Name Preview
       // Match the detected country code (case-insensitive)
       const matchedRow = countryRows.find((r) => r[0] && r[0].toUpperCase() === detectedCountryCode.toUpperCase());
       if (matchedRow) {
         countryCode = matchedRow[0] || detectedCountryCode;
         sheetName = matchedRow[1] || countryCode;
-        console.log(`[WMERNH] Found country mapping: ${countryCode} → sheet "${sheetName}"`);
+        // NEW: Read Alt Name Preview default (column index 4)
+        wmernh_checkAltNamesDefault = matchedRow[4] !== false; // TRUE by default unless explicitly FALSE
+        console.log(`[WMERNH] Found country mapping: ${countryCode} → sheet "${sheetName}", alt preview default: ${wmernh_checkAltNamesDefault}`);
       } else {
         console.warn(`[WMERNH] Country "${detectedCountryCode}" not found in Countries sheet, using defaults`);
         WazeToastr.Alerts.warning(scriptName, `Detected country "${detectedCountryCode}" is not configured in Countries sheet. Using defaults. Contact script author to add support for your country.`);
@@ -1314,6 +1318,9 @@ Version 2026.07.02.06:
       altNamesCheckbox.type = 'checkbox';
       altNamesCheckbox.id = 'rnh-preview-alt-names-checkbox';
       altNamesCheckbox.className = 'rnh-preview-alt-names-checkbox';
+      const localStorageKey = `wme-rnh-preview-alt-names-enabled-${detectedCountryCode}`;
+      const savedState = localStorage.getItem(localStorageKey);
+      previewAltNamesEnabled = savedState !== null ? savedState === 'true' : wmernh_checkAltNamesDefault;
       altNamesCheckbox.checked = previewAltNamesEnabled;
       altNamesCheckbox.onchange = onPreviewAltNamesChanged;
       altNamesCheckbox.disabled = !previewEnabled; // Disable if preview is not enabled
@@ -2422,8 +2429,9 @@ Version 2026.07.02.06:
    */
   function onPreviewAltNamesChanged(event) {
     previewAltNamesEnabled = event.target.checked;
-    localStorage.setItem('wme-rnh-preview-alt-names-enabled', previewAltNamesEnabled);
-    console.log(`${scriptName}: Preview alternative names ${previewAltNamesEnabled ? 'enabled' : 'disabled'}`);
+    const localStorageKey = `wme-rnh-preview-alt-names-enabled-${detectedCountryCode}`;
+    localStorage.setItem(localStorageKey, previewAltNamesEnabled);
+    console.log(`${scriptName}: Preview alternative names ${previewAltNamesEnabled ? 'enabled' : 'disabled'} for country "${detectedCountryCode}"`);
 
     // Refresh highlights and results when this setting changes
     if (previewEnabled) {
