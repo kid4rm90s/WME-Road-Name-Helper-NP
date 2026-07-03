@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.07.02.07
+// @version         2026.07.03.01
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -23,8 +23,9 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.07.02.06:
+Version 2026.07.03.01:
 <strong>New Features & Fixes:</strong><br>
+- Added support for translation pre/post rules from Google Sheets<br>
 - Added color picker to change the highlight color<br>
 - Highlight layer now syncs with the Roads layer visibility<br>
 - Disabled "Preview Alt Names" checkbox for countries that don't support it<br>
@@ -55,13 +56,7 @@ Version 2026.07.02.06:
     color: localStorage.getItem(HIGHLIGHT_COLOR_KEY) || DEFAULT_HIGHLIGHT_COLOR,
   };
 
-  // Nepali translation special rules (pre-translation, applied before Google Translate)
-  const NEPALI_TRANSLATION_RULES = [
-    { regex: /\bRing\s*(Rd|Road)\b/gi, replace: 'चक्रपथ' },      // Ring Rd/Ring Road → चक्रपथ
-    { regex: /\b(Rd|Road)\b/gi, replace: 'सडक' },                  // Rd/Road → सडक
-    { regex: /\b(Marg|Marga)\b/gi, replace: 'मार्ग' }               // Marg/Marga → मार्ग
-    // Add more rules here: { regex: /pattern/gi, replace: 'replacement' }
-  ];
+  // Translation pre-rules are now loaded from the sheet as 'translationPreRules' datatype
 
   let sdk;
   let activeCountryCode = 'NP';       // Default to Nepal if detection fails
@@ -238,6 +233,76 @@ Version 2026.07.02.06:
         case 'general_approved':
           if (value) generalWordApprovedAbbr[key] = value;
           break;
+        case 'translationPostRules':
+          // Post-translation corrections: supports both literal and regex patterns
+          if (key && value) {
+            try {
+              let regex;
+              if (key.startsWith('regex:')) {
+                // Regex pattern
+                const raw = key.substring(6); // Remove 'regex:' prefix
+                let pattern, flags;
+                if (raw.startsWith('/')) {
+                  const lastSlash = raw.lastIndexOf('/');
+                  if (lastSlash > 0) {
+                    pattern = raw.substring(1, lastSlash);
+                    const userFlags = raw.substring(lastSlash + 1);
+                    flags = userFlags.includes('g') ? userFlags : userFlags + 'g';
+                  } else {
+                    pattern = raw.substring(1);
+                    flags = 'g';
+                  }
+                } else {
+                  pattern = raw;
+                  flags = 'g';
+                }
+                regex = new RegExp(pattern, flags);
+              } else {
+                // Literal string: escape special regex characters
+                const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                regex = new RegExp(escaped, 'g');
+              }
+              translationPostRules.push({ regex: regex, replace: value });
+            } catch (e) {
+              console.warn('[WMERNH] Invalid pattern in translationPostRules:', key, e);
+            }
+          }
+          break;
+        case 'translationPreRules':
+          // Pre-translation special rules: supports both literal and regex patterns
+          if (key && value) {
+            try {
+              let regex;
+              if (key.startsWith('regex:')) {
+                // Regex pattern
+                const raw = key.substring(6); // Remove 'regex:' prefix
+                let pattern, flags;
+                if (raw.startsWith('/')) {
+                  const lastSlash = raw.lastIndexOf('/');
+                  if (lastSlash > 0) {
+                    pattern = raw.substring(1, lastSlash);
+                    const userFlags = raw.substring(lastSlash + 1);
+                    flags = userFlags.includes('g') ? userFlags : userFlags + 'g';
+                  } else {
+                    pattern = raw.substring(1);
+                    flags = 'g';
+                  }
+                } else {
+                  pattern = raw;
+                  flags = 'gi';
+                }
+                regex = new RegExp(pattern, flags);
+              } else {
+                // Literal string: escape special regex characters, case-insensitive
+                const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                regex = new RegExp(escaped, 'gi');
+              }
+              translationSpecialRules.push({ regex: regex, replace: value });
+            } catch (e) {
+              console.warn('[WMERNH] Invalid pattern in translationPreRules:', key, e);
+            }
+          }
+          break;
       }
     }
 
@@ -251,7 +316,7 @@ Version 2026.07.02.06:
     wmernh_generalWordSuggestions = generalWordSuggestions;
     wmernh_generalWordApprovedAbbr = generalWordApprovedAbbr;
 
-    console.log(`[WMERNH] Data loaded: approvedAbbr=${Object.keys(approvedAbbr).length}, suggestedAbbr=${Object.keys(suggestedAbbr).length}, suggestedAbbrRegex=${suggestedAbbrRegex.length}, preserveCase=${preserveCaseWords.length}, preserveCaseRegex=${preserveCaseWordsRegex.length}, hwyExact=${Object.keys(suggestedHwyAbbr).length}, noAbbr=${knownNoAbbr.length}, generalSugg=${Object.keys(generalWordSuggestions).length}, generalAppr=${Object.keys(generalWordApprovedAbbr).length}`);
+    console.log(`[WMERNH] Data loaded: approvedAbbr=${Object.keys(approvedAbbr).length}, suggestedAbbr=${Object.keys(suggestedAbbr).length}, suggestedAbbrRegex=${suggestedAbbrRegex.length}, preserveCase=${preserveCaseWords.length}, preserveCaseRegex=${preserveCaseWordsRegex.length}, hwyExact=${Object.keys(suggestedHwyAbbr).length}, noAbbr=${knownNoAbbr.length}, generalSugg=${Object.keys(generalWordSuggestions).length}, generalAppr=${Object.keys(generalWordApprovedAbbr).length}, translationPostRules=${translationPostRules.length}, translationPreRules=${translationSpecialRules.length}`);
   }
 
   /**
@@ -276,13 +341,7 @@ Version 2026.07.02.06:
         translationSourceLanguage = countryRow[4] ? 'auto' : 'auto'; // Column E: Source Language (always 'auto' for auto-detect)
         translationTargetLanguage = countryRow[6] || 'ne'; // Column G: ISO-639-1 Code (e.g., 'ne', 'hi')
         
-        // Set up pre-translation special rules for Nepali
-        translationSpecialRules = [];
-        if (countryCode.toUpperCase() === 'NP') {
-          translationSpecialRules.push(...NEPALI_TRANSLATION_RULES);
-        }
-        
-        console.log(`[WMERNH] Translation settings loaded for "${countryCode}" (${countryName}): active=${translationActive}, targetLang="${translationTargetLanguage}", sourceLang="${translationSourceLanguage}", buttonLabel="${translationButtonLabel}", specialRules=${translationSpecialRules.length}`);
+        console.log(`[WMERNH] Translation settings loaded for "${countryCode}" (${countryName}): active=${translationActive}, targetLang="${translationTargetLanguage}", sourceLang="${translationSourceLanguage}", buttonLabel="${translationButtonLabel}"`);
       } else {
         console.warn(`[WMERNH] Country "${countryCode}" not found in GoogleTranslate sheet, translation disabled`);
         translationActive = false;
@@ -298,11 +357,7 @@ Version 2026.07.02.06:
       translationTargetLanguage = 'ne';
       translationSourceLanguage = 'auto';
       translationButtonLabel = countryCode;
-      // Initialize Nepali special rules as fallback
-      translationSpecialRules = [];
-      if (countryCode.toUpperCase() === 'NP') {
-        translationSpecialRules.push(...NEPALI_TRANSLATION_RULES);
-      }
+      // Translation pre/post rules will be loaded from sheet data
       translationPostRules = [];
     }
   }
@@ -381,23 +436,6 @@ Version 2026.07.02.06:
    *   3. Fetch country's data sheet → buildDataObjects
    */
   async function loadCountryData() {
-    // // Step 0: Detect country from WME SDK
-    // let detectedCountryCode = 'NP'; // fallback
-    // let detectedCountryName = 'Nepal'; // fallback
-    // let detectedCountryAbbr = 'नेपा'; // fallback
-    // try {
-    //   const topCountry = sdk.DataModel.Countries.getTopCountry();
-    //   if (topCountry && topCountry.abbr) {
-    //     detectedCountryCode = topCountry.abbr;  // Use abbr (IN, NP) not id (101, 123)
-    //     detectedCountryName = topCountry.name;  // e.g., "India"
-    //     detectedCountryAbbr = topCountry.abbr;  // e.g., "IN"
-    //     console.log(`[WMERNH] Detected country from SDK: "${detectedCountryCode}" (${detectedCountryName})`);
-    //     WazeToastr.Alerts.info(scriptName, `Detected country: ${detectedCountryName} (${detectedCountryAbbr})`);
-    //   }
-    // } catch (e) {
-    //   console.warn('[WMERNH] Could not detect country from SDK, defaulting to "NP":', e);
-    // }
-
     // Step 1: Fetch Countries sheet to map country code → sheet name
     let detected = detectCountryFromSDK();
     let retries = 0;
@@ -785,6 +823,10 @@ Version 2026.07.02.06:
               let translated = Array.isArray(res) && Array.isArray(res[0]) ? res[0].map(seg => Array.isArray(seg) ? seg[0] : '').join('') : (res?.[0]?.[0]?.[0] ?? replaced);
               // Restore tokens
               translated = translated.replace(/__TOKEN_(\d+)__/g, (_, i) => tokens[+i] || '');
+              // Post-translation fix: Replace 'रोड' with 'सडक'
+              translated = translated.replace(/\u0930\u094B\u0921/g, 'सडक'); // Unicode for 'रोड'
+              translated = translated.replace(/रोड/g, 'सडक'); // Fallback for direct string
+              translated = translated.replace(/मार्गा/g, 'मार्ग'); // Replace 'मार्गा' with 'मार्ग'
 
               // Ensure spaces before and after hyphens, matching English style
               // Only if the original input had ' - ' (space-hyphen-space), enforce it in the output
@@ -1553,7 +1595,7 @@ Version 2026.07.02.06:
       for (const segment of onScreenSegments) {
         processedCount++;
 
-        // Check if segment is editable (or allow all segments if user is 'kid4rm90s' for testing)
+        // Check if segment is editable
         const currentUser = getCurrentUsername();
         const isExceptionUser = currentUser === 'kid4rm90s';
         if (
@@ -2524,6 +2566,14 @@ Version 2026.07.02.06:
   }
   /*
 Changelog:
+Version 2026.07.03.01:
+<strong>New Features & Fixes:</strong><br>
+- Added support for translation pre/post rules from Google Sheets<br>
+- Added color picker to change the highlight color<br>
+- Highlight layer now syncs with the Roads layer visibility<br>
+- Disabled "Preview Alt Names" checkbox for countries that don't support it<br>
+- Bug fix for Portugal Abbreviation data<br>
+- Various bug fixes and improvements.<br>
 Version 2026.07.02.05:
 <strong>New Features & Fixes:</strong><br>
 - Added color picker to change the highlight color<br>
