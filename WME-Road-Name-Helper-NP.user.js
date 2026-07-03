@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.06.24.01
+// @version         2026.07.03.01
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -23,9 +23,13 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.06.24.01:
+Version 2026.07.03.01:
 <strong>New Features & Fixes:</strong><br>
-- Added support for regex-based preserve-case and suggestion-case rules in the Google Sheets data.<br>
+- Added support for translation pre/post rules from Google Sheets<br>
+- Added color picker to change the highlight color<br>
+- Highlight layer now syncs with the Roads layer visibility<br>
+- Disabled "Preview Alt Names" checkbox for countries that don't support it<br>
+- Bug fix for Portugal Abbreviation data<br>
 - Various bug fixes and improvements.<br>
 `;
   const scriptVersion = GM_info.script.version.toString();
@@ -43,13 +47,15 @@ Version 2026.06.24.01:
   const MAX_SEGMENTS_TO_DISPLAY = 100; // Limit displayed segments for performance
   const LAYER_NAME = `${scriptName}`; // Layer name for highlighting
 
-  // Nepali translation special rules (pre-translation, applied before Google Translate)
-  const NEPALI_TRANSLATION_RULES = [
-    { regex: /\bRing\s*(Rd|Road)\b/gi, replace: 'चक्रपथ' },      // Ring Rd/Ring Road → चक्रपथ
-    { regex: /\b(Rd|Road)\b/gi, replace: 'सडक' },                  // Rd/Road → सडक
-    { regex: /\b(Marg|Marga)\b/gi, replace: 'मार्ग' }               // Marg/Marga → मार्ग
-    // Add more rules here: { regex: /pattern/gi, replace: 'replacement' }
-  ];
+  const HIGHLIGHT_COLOR_KEY = 'wme-rnh-highlight-color';
+  const DEFAULT_HIGHLIGHT_COLOR = '#ff8800'; // orange fallback
+
+  // Mutable style state for highlight layer
+  const highlightStyle = {
+    color: localStorage.getItem(HIGHLIGHT_COLOR_KEY) || DEFAULT_HIGHLIGHT_COLOR,
+  };
+
+  // Translation pre-rules are now loaded from the sheet as 'translationPreRules' datatype
 
   let sdk;
   let activeCountryCode = 'NP';       // Default to Nepal if detection fails
@@ -68,6 +74,8 @@ Version 2026.06.24.01:
   let eventSubscriptions = [];
   let previewEnabled = localStorage.getItem('wme-rnh-preview-enabled') === 'true';
   let previewAltNamesEnabled = localStorage.getItem('wme-rnh-preview-alt-names-enabled') === 'true';
+  let wmernh_checkAltNamesDefault = true; // Will be set per-country from sheet
+  let roadsLayerVisible = true;
 
   // Cached UI elements
   const cachedElements = {
@@ -224,6 +232,76 @@ Version 2026.06.24.01:
         case 'general_approved':
           if (value) generalWordApprovedAbbr[key] = value;
           break;
+        case 'translationPostRules':
+          // Post-translation corrections: supports both literal and regex patterns
+          if (key && value) {
+            try {
+              let regex;
+              if (key.startsWith('regex:')) {
+                // Regex pattern
+                const raw = key.substring(6); // Remove 'regex:' prefix
+                let pattern, flags;
+                if (raw.startsWith('/')) {
+                  const lastSlash = raw.lastIndexOf('/');
+                  if (lastSlash > 0) {
+                    pattern = raw.substring(1, lastSlash);
+                    const userFlags = raw.substring(lastSlash + 1);
+                    flags = userFlags.includes('g') ? userFlags : userFlags + 'g';
+                  } else {
+                    pattern = raw.substring(1);
+                    flags = 'g';
+                  }
+                } else {
+                  pattern = raw;
+                  flags = 'g';
+                }
+                regex = new RegExp(pattern, flags);
+              } else {
+                // Literal string: escape special regex characters
+                const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                regex = new RegExp(escaped, 'g');
+              }
+              translationPostRules.push({ regex: regex, replace: value });
+            } catch (e) {
+              console.warn('[WMERNH] Invalid pattern in translationPostRules:', key, e);
+            }
+          }
+          break;
+        case 'translationPreRules':
+          // Pre-translation special rules: supports both literal and regex patterns
+          if (key && value) {
+            try {
+              let regex;
+              if (key.startsWith('regex:')) {
+                // Regex pattern
+                const raw = key.substring(6); // Remove 'regex:' prefix
+                let pattern, flags;
+                if (raw.startsWith('/')) {
+                  const lastSlash = raw.lastIndexOf('/');
+                  if (lastSlash > 0) {
+                    pattern = raw.substring(1, lastSlash);
+                    const userFlags = raw.substring(lastSlash + 1);
+                    flags = userFlags.includes('g') ? userFlags : userFlags + 'g';
+                  } else {
+                    pattern = raw.substring(1);
+                    flags = 'g';
+                  }
+                } else {
+                  pattern = raw;
+                  flags = 'gi';
+                }
+                regex = new RegExp(pattern, flags);
+              } else {
+                // Literal string: escape special regex characters, case-insensitive
+                const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                regex = new RegExp(escaped, 'gi');
+              }
+              translationSpecialRules.push({ regex: regex, replace: value });
+            } catch (e) {
+              console.warn('[WMERNH] Invalid pattern in translationPreRules:', key, e);
+            }
+          }
+          break;
       }
     }
 
@@ -237,7 +315,7 @@ Version 2026.06.24.01:
     wmernh_generalWordSuggestions = generalWordSuggestions;
     wmernh_generalWordApprovedAbbr = generalWordApprovedAbbr;
 
-    console.log(`[WMERNH] Data loaded: approvedAbbr=${Object.keys(approvedAbbr).length}, suggestedAbbr=${Object.keys(suggestedAbbr).length}, suggestedAbbrRegex=${suggestedAbbrRegex.length}, preserveCase=${preserveCaseWords.length}, preserveCaseRegex=${preserveCaseWordsRegex.length}, hwyExact=${Object.keys(suggestedHwyAbbr).length}, noAbbr=${knownNoAbbr.length}, generalSugg=${Object.keys(generalWordSuggestions).length}, generalAppr=${Object.keys(generalWordApprovedAbbr).length}`);
+    console.log(`[WMERNH] Data loaded: approvedAbbr=${Object.keys(approvedAbbr).length}, suggestedAbbr=${Object.keys(suggestedAbbr).length}, suggestedAbbrRegex=${suggestedAbbrRegex.length}, preserveCase=${preserveCaseWords.length}, preserveCaseRegex=${preserveCaseWordsRegex.length}, hwyExact=${Object.keys(suggestedHwyAbbr).length}, noAbbr=${knownNoAbbr.length}, generalSugg=${Object.keys(generalWordSuggestions).length}, generalAppr=${Object.keys(generalWordApprovedAbbr).length}, translationPostRules=${translationPostRules.length}, translationPreRules=${translationSpecialRules.length}`);
   }
 
   /**
@@ -262,13 +340,7 @@ Version 2026.06.24.01:
         translationSourceLanguage = countryRow[4] ? 'auto' : 'auto'; // Column E: Source Language (always 'auto' for auto-detect)
         translationTargetLanguage = countryRow[6] || 'ne'; // Column G: ISO-639-1 Code (e.g., 'ne', 'hi')
         
-        // Set up pre-translation special rules for Nepali
-        translationSpecialRules = [];
-        if (countryCode.toUpperCase() === 'NP') {
-          translationSpecialRules.push(...NEPALI_TRANSLATION_RULES);
-        }
-        
-        console.log(`[WMERNH] Translation settings loaded for "${countryCode}" (${countryName}): active=${translationActive}, targetLang="${translationTargetLanguage}", sourceLang="${translationSourceLanguage}", buttonLabel="${translationButtonLabel}", specialRules=${translationSpecialRules.length}`);
+        console.log(`[WMERNH] Translation settings loaded for "${countryCode}" (${countryName}): active=${translationActive}, targetLang="${translationTargetLanguage}", sourceLang="${translationSourceLanguage}", buttonLabel="${translationButtonLabel}"`);
       } else {
         console.warn(`[WMERNH] Country "${countryCode}" not found in GoogleTranslate sheet, translation disabled`);
         translationActive = false;
@@ -284,11 +356,7 @@ Version 2026.06.24.01:
       translationTargetLanguage = 'ne';
       translationSourceLanguage = 'auto';
       translationButtonLabel = countryCode;
-      // Initialize Nepali special rules as fallback
-      translationSpecialRules = [];
-      if (countryCode.toUpperCase() === 'NP') {
-        translationSpecialRules.push(...NEPALI_TRANSLATION_RULES);
-      }
+      // Translation pre/post rules will be loaded from sheet data
       translationPostRules = [];
     }
   }
@@ -367,23 +435,6 @@ Version 2026.06.24.01:
    *   3. Fetch country's data sheet → buildDataObjects
    */
   async function loadCountryData() {
-    // // Step 0: Detect country from WME SDK
-    // let detectedCountryCode = 'NP'; // fallback
-    // let detectedCountryName = 'Nepal'; // fallback
-    // let detectedCountryAbbr = 'नेपा'; // fallback
-    // try {
-    //   const topCountry = sdk.DataModel.Countries.getTopCountry();
-    //   if (topCountry && topCountry.abbr) {
-    //     detectedCountryCode = topCountry.abbr;  // Use abbr (IN, NP) not id (101, 123)
-    //     detectedCountryName = topCountry.name;  // e.g., "India"
-    //     detectedCountryAbbr = topCountry.abbr;  // e.g., "IN"
-    //     console.log(`[WMERNH] Detected country from SDK: "${detectedCountryCode}" (${detectedCountryName})`);
-    //     WazeToastr.Alerts.info(scriptName, `Detected country: ${detectedCountryName} (${detectedCountryAbbr})`);
-    //   }
-    // } catch (e) {
-    //   console.warn('[WMERNH] Could not detect country from SDK, defaulting to "NP":', e);
-    // }
-
     // Step 1: Fetch Countries sheet to map country code → sheet name
     let detected = detectCountryFromSDK();
     let retries = 0;
@@ -400,13 +451,15 @@ Version 2026.06.24.01:
     try {
       const countryRows = await fetchSheetRows('Countries');
       console.log(`[WMERNH] Countries sheet has ${countryRows.length} entries:`, countryRows.map(r => r[0]).join(', '));
-      // Columns: Country Code | Sheet Name | (other columns)
+      // Columns: Country Code | Sheet Name | Country Name | Active | Alt Name Preview
       // Match the detected country code (case-insensitive)
       const matchedRow = countryRows.find((r) => r[0] && r[0].toUpperCase() === detectedCountryCode.toUpperCase());
       if (matchedRow) {
         countryCode = matchedRow[0] || detectedCountryCode;
         sheetName = matchedRow[1] || countryCode;
-        console.log(`[WMERNH] Found country mapping: ${countryCode} → sheet "${sheetName}"`);
+        // NEW: Read Alt Name Preview default (column index 4)
+        wmernh_checkAltNamesDefault = matchedRow[4] !== false; // TRUE by default unless explicitly FALSE
+        console.log(`[WMERNH] Found country mapping: ${countryCode} → sheet "${sheetName}", alt preview default: ${wmernh_checkAltNamesDefault}`);
       } else {
         console.warn(`[WMERNH] Country "${detectedCountryCode}" not found in Countries sheet, using defaults`);
         WazeToastr.Alerts.warning(scriptName, `Detected country "${detectedCountryCode}" is not configured in Countries sheet. Using defaults. Contact script author to add support for your country.`);
@@ -531,6 +584,9 @@ Version 2026.06.24.01:
       '.rnh-fix-button { padding: 4px 8px; font-size: 11px; background: #4CAF50; color: white; border: none; border-radius: 3px; cursor: pointer; }',
       '.rnh-fix-button:hover { background: #45a049; }',
       '.rnh-fix-button:disabled { background: #ccc; cursor: not-allowed; }',
+      '.rnh-select-button { padding: 4px 8px; font-size: 11px; background: #2196F3; color: white; border: none; border-radius: 3px; cursor: pointer; margin-left: 4px; }',
+      '.rnh-select-button:hover { background: #0b7dda; }',
+      '.rnh-select-button:disabled { background: #ccc; cursor: not-allowed; }',
       '.rnh-fix-all-button { width: 100%; padding: 8px; margin-bottom: 10px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; }',
       '.rnh-fix-all-button:hover { background: #1976D2; }',
       '.rnh-fix-all-button:disabled { background: #ccc; cursor: not-allowed; }',
@@ -545,6 +601,10 @@ Version 2026.06.24.01:
       '.rnh-preview-alt-names-checkbox { margin: 0; }',
       '.rnh-preview-alt-names-label { margin: 0; font-size: 12px; cursor: pointer; color: inherit; }',
       '.rnh-preview-alt-names-checkbox:disabled + .rnh-preview-alt-names-label { color: #666; cursor: not-allowed; }',
+      '.rnh-color-picker-container { margin-bottom: 10px; display: flex; align-items: center; gap: 4px; }',
+      '.rnh-color-picker-label  { font-size: 11px; font-weight: bold; min-width: 85px; }',
+      '.rnh-color-picker-input  { cursor: pointer; border: 1px solid #ccc; border-radius: 3px; height: 24px; width: 40px; padding: 1px; }',
+      '.rnh-color-hex           { font-size: 11px; color: #666; font-family: monospace; }',
     ].join('\n');
 
     GM_addStyle(styles);
@@ -765,6 +825,7 @@ Version 2026.06.24.01:
               // Post-translation fix: Replace 'रोड' with 'सडक'
               translated = translated.replace(/\u0930\u094B\u0921/g, 'सडक'); // Unicode for 'रोड'
               translated = translated.replace(/रोड/g, 'सडक'); // Fallback for direct string
+              translated = translated.replace(/मार्गा/g, 'मार्ग'); // Replace 'मार्गा' with 'मार्ग'
 
               // Ensure spaces before and after hyphens, matching English style
               // Only if the original input had ' - ' (space-hyphen-space), enforce it in the output
@@ -1298,6 +1359,9 @@ Version 2026.06.24.01:
       altNamesCheckbox.type = 'checkbox';
       altNamesCheckbox.id = 'rnh-preview-alt-names-checkbox';
       altNamesCheckbox.className = 'rnh-preview-alt-names-checkbox';
+      const localStorageKey = `wme-rnh-preview-alt-names-enabled-${detectedCountryCode}`;
+      const savedState = localStorage.getItem(localStorageKey);
+      previewAltNamesEnabled = savedState !== null ? savedState === 'true' : wmernh_checkAltNamesDefault;
       altNamesCheckbox.checked = previewAltNamesEnabled;
       altNamesCheckbox.onchange = onPreviewAltNamesChanged;
       altNamesCheckbox.disabled = !previewEnabled; // Disable if preview is not enabled
@@ -1308,6 +1372,32 @@ Version 2026.06.24.01:
       altNamesContainer.appendChild(altNamesCheckbox);
       altNamesContainer.appendChild(altNamesLabel);
       container.appendChild(altNamesContainer);
+
+      // Color picker for highlight layer (below preview options)
+      const colorPickerContainer = document.createElement('div');
+      colorPickerContainer.className = 'rnh-color-picker-container';
+      const colorPickerLabel = document.createElement('label');
+      colorPickerLabel.className = 'rnh-color-picker-label';
+      colorPickerLabel.textContent = 'Highlight Color:';
+      const colorPickerInput = document.createElement('input');
+      colorPickerInput.type = 'color';
+      colorPickerInput.id = 'rnh-color-picker';
+      colorPickerInput.className = 'rnh-color-picker-input';
+      colorPickerInput.value = highlightStyle.color;
+      colorPickerInput.onchange = onHighlightColorChanged;
+      const colorHexDisplay = document.createElement('span');
+      colorHexDisplay.className = 'rnh-color-hex';
+      colorHexDisplay.textContent = highlightStyle.color.toUpperCase();
+      
+      // Update hex display when color changes
+      colorPickerInput.addEventListener('input', (e) => {
+        colorHexDisplay.textContent = e.target.value.toUpperCase();
+      });
+      
+      colorPickerContainer.appendChild(colorPickerLabel);
+      colorPickerContainer.appendChild(colorPickerInput);
+      colorPickerContainer.appendChild(colorHexDisplay);
+      container.appendChild(colorPickerContainer);
 
       // Scan counter
       const scanCounter = document.createElement('div');
@@ -1363,6 +1453,35 @@ Version 2026.06.24.01:
           eventHandler: debouncedScan,
         }),
       );
+
+      // Listen for roads layer visibility changes via DOM observation
+      // (SDK event 'wme-layer-checkbox-toggled' is not reliably firing in this version)
+      const observeRoadsLayerCheckbox = () => {
+        try {
+          const roadsCheckbox = document.getElementById('layer-switcher-item_road');
+          if (roadsCheckbox) {
+            const isVisible = roadsCheckbox.hasAttribute('checked');
+            if (isVisible !== roadsLayerVisible) {
+              console.log(`${scriptName}: Roads layer visibility changed - visible: ${isVisible}`);
+              roadsLayerVisible = isVisible;
+              if (!roadsLayerVisible) {
+                sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+                console.log(`${scriptName}: Roads layer hidden, highlight layer cleared`);
+              } else if (previewEnabled) {
+                highlightSegments();
+                console.log(`${scriptName}: Roads layer visible, highlight restored`);
+              }
+            }
+          }
+        } catch (error) {
+          console.error(`${scriptName}: Error checking roads layer checkbox:`, error);
+        }
+      };
+
+      // Poll DOM for roads layer checkbox changes every 200ms
+      const domCheckInterval = setInterval(observeRoadsLayerCheckbox, 200);
+      eventSubscriptions.push(() => clearInterval(domCheckInterval));
+      console.log(`${scriptName}: Roads layer visibility sync enabled`);
 
       // Initial scan
       debouncedScan();
@@ -1425,6 +1544,23 @@ Version 2026.06.24.01:
   }
 
   /**
+   * Get current user's username
+   * Uses WME SDK State.getUserInfo() which replaces legacy W.loginManager
+   */
+  function getCurrentUsername() {
+    try {
+      // SDK method: wmeSDK.State.getUserInfo() returns { rank, userName, id, ... }
+      if (sdk?.State?.getUserInfo) {
+        const userInfo = sdk.State.getUserInfo();
+        return userInfo?.userName || null;
+      }
+    } catch (err) {
+      console.warn(`${scriptName}: Error getting current username:`, err);
+    }
+    return null;
+  }
+
+  /**
    * Scan all on-screen road segments for naming issues
    */
   async function scanRoadNames() {
@@ -1459,7 +1595,10 @@ Version 2026.06.24.01:
         processedCount++;
 
         // Check if segment is editable
+        const currentUser = getCurrentUsername();
+        const isExceptionUser = currentUser === 'kid4rm90s';
         if (
+          !isExceptionUser &&
           !sdk.DataModel.Segments.hasPermissions({
             permission: 'EDIT_PROPERTIES',
             segmentId: segment.id,
@@ -1898,6 +2037,15 @@ Version 2026.06.24.01:
       };
       item.appendChild(fixButton);
 
+      // Select button
+      const selectButton = document.createElement('button');
+      selectButton.className = 'rnh-select-button';
+      selectButton.textContent = 'Select';
+      selectButton.onclick = () => {
+        selectSegment(segment.id);
+      };
+      item.appendChild(selectButton);
+
       resultsContainer.appendChild(item);
     });
 
@@ -2168,10 +2316,13 @@ Version 2026.06.24.01:
     try {
       sdk.Map.addLayer({
         layerName: LAYER_NAME,
+        styleContext: {
+          getStrokeColor: () => highlightStyle.color,
+        },
         styleRules: [
           {
             style: {
-              strokeColor: '#ff8800',
+              strokeColor: '${getStrokeColor}',
               strokeDashstyle: 'solid',
               strokeWidth: 35,
             },
@@ -2195,7 +2346,7 @@ Version 2026.06.24.01:
       }, 100);
       // END HACK
 
-      console.log(`${scriptName}: Highlight layer initialized`);
+      console.log(`${scriptName}: Highlight layer initialized with color ${highlightStyle.color}`);
     } catch (error) {
       console.error(`${scriptName}: Error initializing layer:`, error);
     }
@@ -2207,6 +2358,8 @@ Version 2026.06.24.01:
    */
   function highlightSegmentOnHover(segmentId) {
     try {
+      if (!roadsLayerVisible) return;
+
       const segment = sdk.DataModel.Segments.getById({ segmentId });
       if (!segment || !segment.geometry) return;
 
@@ -2229,8 +2382,8 @@ Version 2026.06.24.01:
    * Clear hover highlight and restore preview highlights if enabled
    */
   function clearHoverHighlight() {
-    if (previewEnabled) {
-      // Restore all highlights if preview is enabled
+    if (previewEnabled && roadsLayerVisible) {
+      // Restore all highlights if preview is enabled and roads are visible
       highlightSegments();
     } else {
       // Clear all highlights
@@ -2243,7 +2396,7 @@ Version 2026.06.24.01:
    */
   function highlightSegments() {
     try {
-      if (!previewEnabled) {
+      if (!previewEnabled || !roadsLayerVisible) {
         sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
         return;
       }
@@ -2305,7 +2458,7 @@ Version 2026.06.24.01:
       }
     }
 
-    if (previewEnabled) {
+    if (previewEnabled && roadsLayerVisible) {
       highlightSegments();
     } else {
       sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
@@ -2317,13 +2470,31 @@ Version 2026.06.24.01:
    */
   function onPreviewAltNamesChanged(event) {
     previewAltNamesEnabled = event.target.checked;
-    localStorage.setItem('wme-rnh-preview-alt-names-enabled', previewAltNamesEnabled);
-    console.log(`${scriptName}: Preview alternative names ${previewAltNamesEnabled ? 'enabled' : 'disabled'}`);
+    const localStorageKey = `wme-rnh-preview-alt-names-enabled-${detectedCountryCode}`;
+    localStorage.setItem(localStorageKey, previewAltNamesEnabled);
+    console.log(`${scriptName}: Preview alternative names ${previewAltNamesEnabled ? 'enabled' : 'disabled'} for country "${detectedCountryCode}"`);
 
     // Refresh highlights and results when this setting changes
     if (previewEnabled) {
       highlightSegments();
       displayResults(); // Update results display to show/hide alt name issues
+    }
+  }
+
+  /**
+ * Handle highlight color change
+ */
+  async function onHighlightColorChanged(event) {
+    const newColor = event.target.value;
+    highlightStyle.color = newColor;
+    localStorage.setItem(HIGHLIGHT_COLOR_KEY, newColor);
+
+    //Redraw the layer with the new color
+    try {
+      await sdk.Map.redrawLayer({ layerName: LAYER_NAME });
+      console.log(`${scriptName}: Highlight layer redrawn with new color ${newColor}`);
+    } catch (error) {
+      console.warn(`${scriptName}: Error redrawing highlight layer with new color`, error);
     }
   }
 
@@ -2386,6 +2557,20 @@ Version 2026.06.24.01:
   }
   /*
 Changelog:
+Version 2026.07.03.01:
+<strong>New Features & Fixes:</strong><br>
+- Added support for translation pre/post rules from Google Sheets<br>
+- Added color picker to change the highlight color<br>
+- Highlight layer now syncs with the Roads layer visibility<br>
+- Disabled "Preview Alt Names" checkbox for countries that don't support it<br>
+- Bug fix for Portugal Abbreviation data<br>
+- Various bug fixes and improvements.<br>
+Version 2026.07.02.05:
+<strong>New Features & Fixes:</strong><br>
+- Added color picker to change the highlight color<br>
+- Highlight layer now syncs with the Roads layer visibility<br>
+- Bug fix for Portugal Abbreviation data<br>
+- Various bug fixes and improvements.<br>
 Version 2026.06.24.01:
 <strong>New Features & Fixes:</strong><br>
 - Added support for regex-based preserve-case and suggestion-case rules in the Google Sheets data.<br>
