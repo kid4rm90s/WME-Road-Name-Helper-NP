@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.08.03.05
+// @version         2026.08.04.02
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -24,12 +24,13 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.08.03.05:
+Version 2026.08.04.02:
 <strong>New Features & Fixes:</strong><br>
 - Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
 - Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
 - Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
 - preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
+- Fixed issue where typed primary name is missing when translation button is clicked, causing name null error <br>
 - Various bug fixes and improvements.<br>
 `;
   const scriptVersion = GM_info.script.version.toString();
@@ -940,13 +941,48 @@ Version 2026.08.03.05:
             alert('Selected segment not found!');
             return;
           }
-          // Get cityId from primary street
-          const primaryStreet = sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
-          const cityId = primaryStreet && primaryStreet.cityId ? primaryStreet.cityId : null;
+          // Resolve cityId safely (primary street, then alt streets, then top city)
+          const getStreetCityId = (streetId) => {
+            if (!streetId) return null;
+            try {
+              const street = sdk.DataModel.Streets.getById({ streetId });
+              return street && street.cityId ? street.cityId : null;
+            } catch (e) {
+              return null;
+            }
+          };
+
+          let cityId = getStreetCityId(segment.primaryStreetId);
+          if (!cityId && Array.isArray(segment.alternateStreetIds)) {
+            for (const sid of segment.alternateStreetIds) {
+              cityId = getStreetCityId(sid);
+              if (cityId) break;
+            }
+          }
+          if (!cityId) {
+            const topCity = sdk.DataModel.Cities.getTopCity();
+            cityId = topCity && topCity.id ? topCity.id : null;
+          }
           if (!cityId) {
             alert('Could not determine city for alt name.');
             return;
           }
+
+          // If primary is unsaved in UI (no primaryStreetId in model), preserve it in this update.
+          let primaryStreetIdForUpdate = segment.primaryStreetId || null;
+          if (!primaryStreetIdForUpdate) {
+            const root = element.getRootNode();
+            const host = root && root.host ? root.host : null;
+            const isPrimaryStreetInput = !!(host && host.matches && host.matches('wz-autocomplete.street-name'));
+            if (isPrimaryStreetInput && currentValue) {
+              let typedPrimaryStreet = sdk.DataModel.Streets.getStreet({ cityId, streetName: currentValue });
+              if (!typedPrimaryStreet) {
+                typedPrimaryStreet = sdk.DataModel.Streets.addStreet({ streetName: currentValue, cityId });
+              }
+              primaryStreetIdForUpdate = typedPrimaryStreet.id;
+            }
+          }
+
           // Check if alt street with this name already exists
           let altStreet = sdk.DataModel.Streets.getStreet({ cityId, streetName: translated });
           if (!altStreet) {
@@ -956,7 +992,14 @@ Version 2026.08.03.05:
           let alternateStreetIds = Array.isArray(segment.alternateStreetIds) ? [...segment.alternateStreetIds] : [];
           if (!alternateStreetIds.includes(altStreet.id)) {
             alternateStreetIds.push(altStreet.id);
-            await sdk.DataModel.Segments.updateAddress({ segmentId, alternateStreetIds });
+            const addressData = { alternateStreetIds };
+            if (primaryStreetIdForUpdate) {
+              addressData.primaryStreetId = primaryStreetIdForUpdate;
+            }
+            await sdk.DataModel.Segments.updateAddress({
+              segmentId,
+              addressData,
+            });
             WazeToastr.Alerts.success(`${scriptName}`, `Nepali alt name "${translated}" added successfully!`);
           } else {
             WazeToastr.Alerts.info(`${scriptName}`, `Nepali alt name "${translated}" already present.`);
@@ -965,75 +1008,6 @@ Version 2026.08.03.05:
           console.error(`Failed to add Nepali alt name "${translated}" via SDK:`, err);
           alert(`Failed to add Nepali alt name "${translated}". See console for details.`);
         }
-
-        // --- DOM-based alt name update (deprecated, now commented out) ---
-        /*
-        // Try to find the alt and primary name fields in the same edit panel as the current element
-        let altInput = null;
-        let primaryInput = null;
-        let root = element.getRootNode();
-        if (root && root.host && root.host.closest) {
-          let panel = root.host.closest('.edit-panel, .edit-alt-street-card');
-          if (panel) {
-            // Try all wz-autocomplete.alt-street-name in this panel
-            let altComps = panel.querySelectorAll('wz-autocomplete.alt-street-name');
-            for (let comp of altComps) {
-              if (comp.shadowRoot) {
-                let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-                if (wzInput) {
-                  altInput = wzInput;
-                  break;
-                }
-              }
-            }
-            // Try all wz-autocomplete.street-name in this panel
-            let primaryComps = panel.querySelectorAll('wz-autocomplete.street-name');
-            for (let comp of primaryComps) {
-              if (comp.shadowRoot) {
-                let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-                if (wzInput) {
-                  primaryInput = wzInput;
-                  break;
-                }
-              }
-            }
-          }
-        }
-        // Fallback: try global selectors as before
-        if (!altInput) {
-          let altComps = document.querySelectorAll('wz-autocomplete.alt-street-name');
-          for (let comp of altComps) {
-            if (comp.shadowRoot) {
-              let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-              if (wzInput) {
-                altInput = wzInput;
-                break;
-              }
-            }
-          }
-        }
-        if (!primaryInput) {
-          let primaryComps = document.querySelectorAll('wz-autocomplete.street-name');
-          for (let comp of primaryComps) {
-            if (comp.shadowRoot) {
-              let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-              if (wzInput) {
-                primaryInput = wzInput;
-                break;
-              }
-            }
-          }
-        }
-        // Prefer alt if present, else primary
-        let targetInput = altInput || primaryInput;
-        if (targetInput) {
-          targetInput.value = translated;
-          targetInput.dispatchEvent(new Event('input', { bubbles: true }));
-          targetInput.dispatchEvent(new Event('change', { bubbles: true }));
-        } else {
-          alert('Name field not found!');
-        }
-        */
       });
     }
 
@@ -2319,14 +2293,12 @@ Version 2026.08.03.05:
 
       // Only update if there are changes
       if (hasChanges) {
-        // Build update parameters - only include what actually changed
-        const updateParams = {
-          segmentId: segment.id,
-        };
+        // Build addressData parameters - only include what actually changed
+        const addressData = {};
 
         // Only include primaryStreetId if it changed
         if (newPrimaryStreetId) {
-          updateParams.primaryStreetId = newPrimaryStreetId;
+          addressData.primaryStreetId = newPrimaryStreetId;
         }
 
         // Only include alternateStreetIds if at least one alt street changed
@@ -2335,9 +2307,13 @@ Version 2026.08.03.05:
           Object.keys(altStreetUpdates).forEach((index) => {
             newAlternateStreetIds[parseInt(index)] = altStreetUpdates[index];
           });
-          updateParams.alternateStreetIds = newAlternateStreetIds;
+          addressData.alternateStreetIds = newAlternateStreetIds;
         }
 
+        const updateParams = {
+          segmentId: segment.id,
+          addressData,
+        };
         console.log(`${scriptName}: Updating segment ${segment.id}:`, updateParams);
         await sdk.DataModel.Segments.updateAddress(updateParams);
         console.log(`${scriptName}: Successfully updated segment ${segment.id}`);
@@ -2688,6 +2664,14 @@ Version 2026.08.03.05:
   }
   /*
 Changelog:
+Version 2026.08.04.02:
+<strong>New Features & Fixes:</strong><br>
+- Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
+- Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
+- Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
+- preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
+- Fixed issue where typed primary name is missing when translation button is clicked, causing name null error <br>
+- Various bug fixes and improvements.<br>
 Version 2026.08.03.05:
 <strong>New Features & Fixes:</strong><br>
 - Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
