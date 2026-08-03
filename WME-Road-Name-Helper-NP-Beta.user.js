@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.07.03.01
+// @version         2026.08.03.01
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -25,11 +25,7 @@
   const updateMessage = `
 Version 2026.07.03.01:
 <strong>New Features & Fixes:</strong><br>
-- Added support for translation pre/post rules from Google Sheets<br>
-- Added color picker to change the highlight color<br>
-- Highlight layer now syncs with the Roads layer visibility<br>
-- Disabled "Preview Alt Names" checkbox for countries that don't support it<br>
-- Bug fix for Portugal Abbreviation data<br>
+- preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
 - Various bug fixes and improvements.<br>
 `;
   const scriptVersion = GM_info.script.version.toString();
@@ -39,6 +35,7 @@ Version 2026.07.03.01:
   const forumURL = 'https://github.com/kid4rm90s/WME-Road-Name-Helper-NP/issues';
   const SCRIPT_ID = 'wme-road-name-helper-np-beta';
   const SPREADSHEET_ID = '1v5oktSBohAGIc_yAs2XBT2xK8oZ9FFR9tT5rT_hL_C8';
+  //spreadsheet URL : https://docs.google.com/spreadsheets/d/1v5oktSBohAGIc_yAs2XBT2xK8oZ9FFR9tT5rT_hL_C8/
   const SHEET_CACHE_KEY_PREFIX = 'wme-rnh-data-';
   // const SHEET_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
   const SHEET_CACHE_TTL_MS = 0; // Fetch fresh on every page load (for testing)
@@ -532,7 +529,11 @@ Version 2026.07.03.01:
     return str
       .split(/\s+/)
       .map(function (txt) {
-      // If word matches a preserve-case word (case-insensitive), use the preserved version
+      // Preserve-case words: try exact-case match first so entries like "a" and "A"
+      // (or "e" and "E") can each be preserved as-is; fall back to case-insensitive
+      // normalization for single-casing entries (e.g. "De" -> "de").
+        const preserveExact = wmernh_preserveCaseWords.find((w) => w === txt);
+        if (preserveExact) return preserveExact;
         const preserve = wmernh_preserveCaseWords.find((w) => w.toLowerCase() === txt.toLowerCase());
         if (preserve) return preserve;
       // Check regex-based preserve-case patterns
