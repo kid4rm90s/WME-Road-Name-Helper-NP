@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.08.04.02
+// @version         2026.08.05.02
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -24,7 +24,7 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.08.04.02:
+Version 2026.08.05.02:
 <strong>New Features & Fixes:</strong><br>
 - Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
 - Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
@@ -968,13 +968,32 @@ Version 2026.08.04.02:
             return;
           }
 
-          // If primary is unsaved in UI (no primaryStreetId in model), preserve it in this update.
+          // The primary street must be included in the address update, otherwise
+          // WME clears it ("typed primary name is missing when translation button is pressed").
+          // Detect whether this translate button sits on the primary street field.
+          const root = element.getRootNode();
+          const host = root && root.host ? root.host : null;
+          const isPrimaryStreetInput = !!(host && host.matches && host.matches('wz-autocomplete.street-name'));
+
+          // Resolve the primary street ID to preserve:
+          //  - the existing saved primary street, or
+          //  - the street matching the name currently typed in the primary field
+          //    (get-or-create), which catches unsaved or renamed primary names.
           let primaryStreetIdForUpdate = segment.primaryStreetId || null;
-          if (!primaryStreetIdForUpdate) {
-            const root = element.getRootNode();
-            const host = root && root.host ? root.host : null;
-            const isPrimaryStreetInput = !!(host && host.matches && host.matches('wz-autocomplete.street-name'));
-            if (isPrimaryStreetInput && currentValue) {
+          if (isPrimaryStreetInput && currentValue) {
+            // Read the currently saved primary name (empty if the name is unsaved)
+            let savedPrimaryName = '';
+            if (segment.primaryStreetId) {
+              try {
+                const savedPrimary = sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
+                savedPrimaryName = savedPrimary && savedPrimary.name ? savedPrimary.name : '';
+              } catch (e) {
+                savedPrimaryName = '';
+              }
+            }
+            // If the typed name differs from the saved primary, get-or-create the
+            // street for the typed value so the rename/new name is preserved.
+            if (savedPrimaryName.toLowerCase() !== currentValue.toLowerCase()) {
               let typedPrimaryStreet = sdk.DataModel.Streets.getStreet({ cityId, streetName: currentValue });
               if (!typedPrimaryStreet) {
                 typedPrimaryStreet = sdk.DataModel.Streets.addStreet({ streetName: currentValue, cityId });
@@ -1312,7 +1331,7 @@ Version 2026.08.04.02:
     badgeBtn.type = 'button';
     badgeBtn.title = `${scriptName}`;
     badgeBtn.innerHTML = `
-      <span id="wmernh-alert-icon" style="font-size: 18px; line-height: 1;">⚠️</span>
+      <i class="w-icon w-icon-list" id="wmernh-alert-icon" style="font-size: 18px; line-height: 1;" title="Road name issues found"></i>
       <wz-notification-indicator value="0" id="wmernh-alert-count" style="display: none;"></wz-notification-indicator>
     `;
     badgeBtn.addEventListener('click', openSidebarTab);
@@ -1330,12 +1349,14 @@ Version 2026.08.04.02:
     const count = scannedSegments.length;
     const badgeBtn = alertBadge.querySelector('#wmernh-alert-button');
     const countBadge = alertBadge.querySelector('#wmernh-alert-count');
+    const icon = alertBadge.querySelector('#wmernh-alert-icon');
     if (count > 0) {
       if (countBadge) {
         countBadge.value = count;
         countBadge.style.display = 'inline-flex';
       }
       if (badgeBtn) badgeBtn.title = `${count} segment${count === 1 ? '' : 's'} with road name issues. Click to open ${scriptName}.`;
+      if (icon) icon.style.color = '#ff3333ff'; // Red when issues found
       alertBadge.style.display = 'flex';
     } else {
       if (countBadge) countBadge.style.display = 'none';
