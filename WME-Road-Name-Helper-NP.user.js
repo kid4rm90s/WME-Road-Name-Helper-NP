@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.07.03.01
+// @version         2026.08.05.02
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -12,6 +12,7 @@
 // @connect         translate.googleapis.com
 // @connect         docs.google.com
 // @namespace       https://greasyfork.org/users/1087400
+// @require         https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js
 // @require         https://greasyfork.org/scripts/560385/code/WazeToastr.js
 // @downloadURL     https://update.greasyfork.org/scripts/538171/WME%20Road%20Name%20Helper%20NP.user.js
 // @updateURL       https://update.greasyfork.org/scripts/538171/WME%20Road%20Name%20Helper%20NP.meta.js
@@ -23,13 +24,13 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.07.03.01:
+Version 2026.08.05.02:
 <strong>New Features & Fixes:</strong><br>
-- Added support for translation pre/post rules from Google Sheets<br>
-- Added color picker to change the highlight color<br>
-- Highlight layer now syncs with the Roads layer visibility<br>
-- Disabled "Preview Alt Names" checkbox for countries that don't support it<br>
-- Bug fix for Portugal Abbreviation data<br>
+- Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
+- Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
+- Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
+- preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
+- Fixed issue where typed primary name is missing when translation button is clicked, causing name null error <br>
 - Various bug fixes and improvements.<br>
 `;
   const scriptVersion = GM_info.script.version.toString();
@@ -76,6 +77,11 @@ Version 2026.07.03.01:
   let previewAltNamesEnabled = localStorage.getItem('wme-rnh-preview-alt-names-enabled') === 'true';
   let wmernh_checkAltNamesDefault = true; // Will be set per-country from sheet
   let roadsLayerVisible = true;
+
+  // Sidebar tab label (lets the alert badge open the script tab) + alert badge below Settings
+  let sidebarTabLabel = null;
+  let alertBadge = null;
+  let alertBadgeTimer = null;
 
   // Cached UI elements
   const cachedElements = {
@@ -531,7 +537,11 @@ Version 2026.07.03.01:
     return str
       .split(/\s+/)
       .map(function (txt) {
-        // If word matches a preserve-case word (case-insensitive), use the preserved version
+      // Preserve-case words: try exact-case match first so entries like "a" and "A"
+      // (or "e" and "E") can each be preserved as-is; fall back to case-insensitive
+      // normalization for single-casing entries (e.g. "De" -> "de").
+        const preserveExact = wmernh_preserveCaseWords.find((w) => w === txt);
+        if (preserveExact) return preserveExact;
         const preserve = wmernh_preserveCaseWords.find((w) => w.toLowerCase() === txt.toLowerCase());
         if (preserve) return preserve;
         // Check regex-based preserve-case patterns
@@ -929,13 +939,67 @@ Version 2026.07.03.01:
             alert('Selected segment not found!');
             return;
           }
-          // Get cityId from primary street
-          const primaryStreet = sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
-          const cityId = primaryStreet && primaryStreet.cityId ? primaryStreet.cityId : null;
+          // Resolve cityId safely (primary street, then alt streets, then top city)
+          const getStreetCityId = (streetId) => {
+            if (!streetId) return null;
+            try {
+              const street = sdk.DataModel.Streets.getById({ streetId });
+              return street && street.cityId ? street.cityId : null;
+            } catch (e) {
+              return null;
+            }
+          };
+
+          let cityId = getStreetCityId(segment.primaryStreetId);
+          if (!cityId && Array.isArray(segment.alternateStreetIds)) {
+            for (const sid of segment.alternateStreetIds) {
+              cityId = getStreetCityId(sid);
+              if (cityId) break;
+            }
+          }
+          if (!cityId) {
+            const topCity = sdk.DataModel.Cities.getTopCity();
+            cityId = topCity && topCity.id ? topCity.id : null;
+          }
           if (!cityId) {
             alert('Could not determine city for alt name.');
             return;
           }
+
+          // The primary street must be included in the address update, otherwise
+          // WME clears it ("typed primary name is missing when translation button is pressed").
+          // Detect whether this translate button sits on the primary street field.
+          const root = element.getRootNode();
+          const host = root && root.host ? root.host : null;
+          const isPrimaryStreetInput = !!(host && host.matches && host.matches('wz-autocomplete.street-name'));
+
+          // Resolve the primary street ID to preserve:
+          //  - the existing saved primary street, or
+          //  - the street matching the name currently typed in the primary field
+          //    (get-or-create), which catches unsaved or renamed primary names.
+          let primaryStreetIdForUpdate = segment.primaryStreetId || null;
+          if (isPrimaryStreetInput && currentValue) {
+            // Read the currently saved primary name (empty if the name is unsaved)
+            let savedPrimaryName = '';
+            if (segment.primaryStreetId) {
+              try {
+                const savedPrimary = sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
+                savedPrimaryName = savedPrimary && savedPrimary.name ? savedPrimary.name : '';
+              } catch (e) {
+                savedPrimaryName = '';
+              }
+            }
+            // If the typed name differs from the saved primary, get-or-create the
+            // street for the typed value so the rename/new name is preserved.
+            if (savedPrimaryName.toLowerCase() !== currentValue.toLowerCase()) {
+              let typedPrimaryStreet = sdk.DataModel.Streets.getStreet({ cityId, streetName: currentValue });
+              if (!typedPrimaryStreet) {
+                typedPrimaryStreet = sdk.DataModel.Streets.addStreet({ streetName: currentValue, cityId });
+              }
+              primaryStreetIdForUpdate = typedPrimaryStreet.id;
+            }
+          }
+
           // Check if alt street with this name already exists
           let altStreet = sdk.DataModel.Streets.getStreet({ cityId, streetName: translated });
           if (!altStreet) {
@@ -945,7 +1009,14 @@ Version 2026.07.03.01:
           let alternateStreetIds = Array.isArray(segment.alternateStreetIds) ? [...segment.alternateStreetIds] : [];
           if (!alternateStreetIds.includes(altStreet.id)) {
             alternateStreetIds.push(altStreet.id);
-            await sdk.DataModel.Segments.updateAddress({ segmentId, alternateStreetIds });
+            const addressData = { alternateStreetIds };
+            if (primaryStreetIdForUpdate) {
+              addressData.primaryStreetId = primaryStreetIdForUpdate;
+            }
+            await sdk.DataModel.Segments.updateAddress({
+              segmentId,
+              addressData,
+            });
             WazeToastr.Alerts.success(`${scriptName}`, `Nepali alt name "${translated}" added successfully!`);
           } else {
             WazeToastr.Alerts.info(`${scriptName}`, `Nepali alt name "${translated}" already present.`);
@@ -954,75 +1025,6 @@ Version 2026.07.03.01:
           console.error(`Failed to add Nepali alt name "${translated}" via SDK:`, err);
           alert(`Failed to add Nepali alt name "${translated}". See console for details.`);
         }
-
-        // --- DOM-based alt name update (deprecated, now commented out) ---
-        /*
-        // Try to find the alt and primary name fields in the same edit panel as the current element
-        let altInput = null;
-        let primaryInput = null;
-        let root = element.getRootNode();
-        if (root && root.host && root.host.closest) {
-          let panel = root.host.closest('.edit-panel, .edit-alt-street-card');
-          if (panel) {
-            // Try all wz-autocomplete.alt-street-name in this panel
-            let altComps = panel.querySelectorAll('wz-autocomplete.alt-street-name');
-            for (let comp of altComps) {
-              if (comp.shadowRoot) {
-                let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-                if (wzInput) {
-                  altInput = wzInput;
-                  break;
-                }
-              }
-            }
-            // Try all wz-autocomplete.street-name in this panel
-            let primaryComps = panel.querySelectorAll('wz-autocomplete.street-name');
-            for (let comp of primaryComps) {
-              if (comp.shadowRoot) {
-                let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-                if (wzInput) {
-                  primaryInput = wzInput;
-                  break;
-                }
-              }
-            }
-          }
-        }
-        // Fallback: try global selectors as before
-        if (!altInput) {
-          let altComps = document.querySelectorAll('wz-autocomplete.alt-street-name');
-          for (let comp of altComps) {
-            if (comp.shadowRoot) {
-              let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-              if (wzInput) {
-                altInput = wzInput;
-                break;
-              }
-            }
-          }
-        }
-        if (!primaryInput) {
-          let primaryComps = document.querySelectorAll('wz-autocomplete.street-name');
-          for (let comp of primaryComps) {
-            if (comp.shadowRoot) {
-              let wzInput = comp.shadowRoot.querySelector('wz-text-input');
-              if (wzInput) {
-                primaryInput = wzInput;
-                break;
-              }
-            }
-          }
-        }
-        // Prefer alt if present, else primary
-        let targetInput = altInput || primaryInput;
-        if (targetInput) {
-          targetInput.value = translated;
-          targetInput.dispatchEvent(new Event('input', { bubbles: true }));
-          targetInput.dispatchEvent(new Event('change', { bubbles: true }));
-        } else {
-          alert('Name field not found!');
-        }
-        */
       });
     }
 
@@ -1298,11 +1300,90 @@ Version 2026.07.03.01:
 
   // ========== SIDEBAR PANEL FUNCTIONS ==========
 
+  // ========== ALERT BADGE (below Settings) ==========
+
+  /**
+   * Create the ⚠️ alert badge below WME's Settings (prefs) sidebar item.
+   * Visible while a scan found road name issues; clicking it opens the script tab.
+   * Pattern follows EZRoad Mod's bug icon (wz-button + wz-notification-indicator).
+   */
+  function createAlertBadge() {
+    if (alertBadge) return;
+
+    // Place below WME's Settings item in the left sidebar nav
+    const prefsItem = document.querySelector('wz-navigation-item[data-for="prefs"]');
+    if (!prefsItem) {
+      // Sidebar not ready yet — retry until it exists
+      alertBadgeTimer = setTimeout(createAlertBadge, 1000);
+      return;
+    }
+
+    const wrapper = document.createElement('div');
+    wrapper.id = 'wmernh-alert-badge';
+    wrapper.style.cssText = 'display: none; justify-content: center; align-items: center; padding-top: 8px; padding-bottom: 8px;';
+
+    const badgeBtn = document.createElement('wz-button');
+    badgeBtn.color = 'text';
+    badgeBtn.size = 'sm';
+    badgeBtn.id = 'wmernh-alert-button';
+    badgeBtn.type = 'button';
+    badgeBtn.title = `${scriptName}`;
+    badgeBtn.innerHTML = `
+      <i class="w-icon w-icon-list" id="wmernh-alert-icon" style="font-size: 18px; line-height: 1;" title="Road name issues found"></i>
+      <wz-notification-indicator value="0" id="wmernh-alert-count" style="display: none;"></wz-notification-indicator>
+    `;
+    badgeBtn.addEventListener('click', openSidebarTab);
+    wrapper.appendChild(badgeBtn);
+
+    prefsItem.insertAdjacentElement('afterend', wrapper);
+    alertBadge = wrapper;
+  }
+
+  /**
+   * Show/hide the alert badge based on whether the last scan found issues.
+   */
+  function updateAlertBadge() {
+    if (!alertBadge) return;
+    const count = scannedSegments.length;
+    const badgeBtn = alertBadge.querySelector('#wmernh-alert-button');
+    const countBadge = alertBadge.querySelector('#wmernh-alert-count');
+    const icon = alertBadge.querySelector('#wmernh-alert-icon');
+    if (count > 0) {
+      if (countBadge) {
+        countBadge.value = count;
+        countBadge.style.display = 'inline-flex';
+      }
+      if (badgeBtn) badgeBtn.title = `${count} segment${count === 1 ? '' : 's'} with road name issues. Click to open ${scriptName}.`;
+      if (icon) icon.style.color = '#ff3333ff'; // Red when issues found
+      alertBadge.style.display = 'flex';
+    } else {
+      if (countBadge) countBadge.style.display = 'none';
+      alertBadge.style.display = 'none';
+    }
+  }
+
+  /**
+   * Programmatically open the script's sidebar tab.
+   * The SDK's tabLabel is the clickable tab button; clicking it activates the pane.
+   */
+  function openSidebarTab() {
+    if (!sidebarTabLabel) return;
+    try {
+      sidebarTabLabel.click();
+    } catch (e) {
+      console.warn(`${scriptName}: Could not open sidebar tab:`, e);
+    }
+  }
+
   async function initSidebarPanel() {
     try {
       addSidebarStyles();
 
       const { tabLabel, tabPane } = await sdk.Sidebar.registerScriptTab();
+
+      // Keep a reference to the tab label so the alert badge can open the panel
+      sidebarTabLabel = tabLabel;
+      createAlertBadge();
 
       // Set tab label
       tabLabel.textContent = 'RNH';
@@ -1454,6 +1535,24 @@ Version 2026.07.03.01:
         }),
       );
 
+      // Rescan after undo so results stay in sync with WME state
+      eventSubscriptions.push(
+        sdk.Events.on({
+          eventName: 'wme-after-undo',
+          eventHandler: debouncedScan,
+        }),
+      );
+
+      // Rescan when new map data finishes loading. Pan/zoom loads segments from the
+      // server asynchronously, so 'wme-map-move-end' fires before the new area's data
+      // is in the model — rescanning on 'wme-map-data-loaded' catches those segments.
+      eventSubscriptions.push(
+        sdk.Events.on({
+          eventName: 'wme-map-data-loaded',
+          eventHandler: debouncedScan,
+        }),
+      );
+
       // Listen for roads layer visibility changes via DOM observation
       // (SDK event 'wme-layer-checkbox-toggled' is not reliably firing in this version)
       const observeRoadsLayerCheckbox = () => {
@@ -1515,6 +1614,16 @@ Version 2026.07.03.01:
       }
     });
     eventSubscriptions = [];
+
+    // Remove the alert badge (and stop its retry timer)
+    if (alertBadgeTimer) {
+      clearTimeout(alertBadgeTimer);
+      alertBadgeTimer = null;
+    }
+    if (alertBadge && alertBadge.parentNode) {
+      alertBadge.parentNode.removeChild(alertBadge);
+    }
+    alertBadge = null;
   }
 
   /**
@@ -1529,18 +1638,23 @@ Version 2026.07.03.01:
     }, SCAN_DEBOUNCE_DELAY);
   }
 
+  /* global turf */
+
+  /**
+   * Check if a segment's geometry intersects the current map viewport.
+   * Uses Turf (bundled via @require; WME also bundles Turf natively).
+   * Same approach as WME Locksmith: booleanIntersects vs bboxPolygon(extent).
+   */
   function onScreen(geometry) {
-    if (!geometry || !currentMapExtent) return false;
-
-    const [left, bottom, right, top] = currentMapExtent;
-
-    if (geometry.type === 'Point') {
-      const [lon, lat] = geometry.coordinates;
-      return lon >= left && lon <= right && lat >= bottom && lat <= top;
-    } else if (geometry.type === 'LineString') {
-      return geometry.coordinates.some(([lon, lat]) => lon >= left && lon <= right && lat >= bottom && lat <= top);
+    if (!geometry) return false;
+    const extent = currentMapExtent || (sdk?.Map?.getMapExtent ? sdk.Map.getMapExtent() : null);
+    if (!extent) return false;
+    try {
+      return turf.booleanIntersects(geometry, turf.bboxPolygon(extent));
+    } catch (e) {
+      console.warn(`${scriptName}: onScreen turf error:`, e);
+      return false;
     }
-    return true;
   }
 
   /**
@@ -1685,6 +1799,7 @@ Version 2026.07.03.01:
       updateProgress(false);
       updateScanCounter(totalCount);
       displayResults();
+      updateAlertBadge();
 
       // Highlight segments if preview is enabled
       if (previewEnabled) {
@@ -1693,6 +1808,7 @@ Version 2026.07.03.01:
     } catch (error) {
       console.error(`${scriptName}: Error scanning road names:`, error);
       updateProgress(false);
+      updateAlertBadge();
 
       // Show error message to user
       if (cachedElements.resultsContainer) {
@@ -2196,14 +2312,12 @@ Version 2026.07.03.01:
 
       // Only update if there are changes
       if (hasChanges) {
-        // Build update parameters - only include what actually changed
-        const updateParams = {
-          segmentId: segment.id,
-        };
+        // Build addressData parameters - only include what actually changed
+        const addressData = {};
 
         // Only include primaryStreetId if it changed
         if (newPrimaryStreetId) {
-          updateParams.primaryStreetId = newPrimaryStreetId;
+          addressData.primaryStreetId = newPrimaryStreetId;
         }
 
         // Only include alternateStreetIds if at least one alt street changed
@@ -2212,9 +2326,13 @@ Version 2026.07.03.01:
           Object.keys(altStreetUpdates).forEach((index) => {
             newAlternateStreetIds[parseInt(index)] = altStreetUpdates[index];
           });
-          updateParams.alternateStreetIds = newAlternateStreetIds;
+          addressData.alternateStreetIds = newAlternateStreetIds;
         }
 
+        const updateParams = {
+          segmentId: segment.id,
+          addressData,
+        };
         console.log(`${scriptName}: Updating segment ${segment.id}:`, updateParams);
         await sdk.DataModel.Segments.updateAddress(updateParams);
         console.log(`${scriptName}: Successfully updated segment ${segment.id}`);
@@ -2557,6 +2675,21 @@ Version 2026.07.03.01:
   }
   /*
 Changelog:
+Version 2026.08.04.02:
+<strong>New Features & Fixes:</strong><br>
+- Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
+- Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
+- Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
+- preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
+- Fixed issue where typed primary name is missing when translation button is clicked, causing name null error <br>
+- Various bug fixes and improvements.<br>
+Version 2026.08.03.05:
+<strong>New Features & Fixes:</strong><br>
+- Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
+- Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
+- Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
+- preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
+- Various bug fixes and improvements.<br>
 Version 2026.07.03.01:
 <strong>New Features & Fixes:</strong><br>
 - Added support for translation pre/post rules from Google Sheets<br>
