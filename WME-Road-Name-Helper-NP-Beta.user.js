@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.10.06.01
+// @version         2026.08.05.02
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -24,9 +24,8 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.10.06.01:
+Version 2026.08.05.02:
 <strong>New Features & Fixes:</strong><br>
-- Capitalization inside brackets is now handled: the first letter of any text in parentheses is capitalized (e.g. "Chandra Surya Marga (kha)" → "Chandra Surya Marga (Kha)"), so bracket contents are no longer lowercased. <br>
 - Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
 - Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
 - Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
@@ -537,13 +536,7 @@ Version 2026.10.06.01:
   // ========== END GOOGLE SHEETS DATA LOADING ==========
 
   function wmernh_titleCase(str) {
-    // Capitalize the first letter inside parentheses so bracket contents are not
-    // lowercased by the per-word pass below (e.g. "(kha)" → "(Kha)").
-    // Leading non-letters (digits, spaces, Devanagari) are skipped, not consumed.
-    const withBracketsFixed = str.replace(/\(([^()]*)\)/g, (match, inner) =>
-      '(' + inner.replace(/[a-zA-Z]/, (c) => c.toUpperCase()) + ')'
-    );
-    return withBracketsFixed
+    return str
       .split(/\s+/)
       .map(function (txt) {
       // Preserve-case words: try exact-case match first so entries like "a" and "A"
