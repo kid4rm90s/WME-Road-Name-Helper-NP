@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.08.05.02
+// @version         2026.10.06.02
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -24,7 +24,7 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.08.05.02:
+Version 2026.10.06.02:
 <strong>New Features & Fixes:</strong><br>
 - Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
 - Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
