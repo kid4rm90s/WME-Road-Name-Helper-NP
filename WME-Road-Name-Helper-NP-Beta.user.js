@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.12.13.01
+// @version         2026.12.14.01
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
@@ -26,8 +26,10 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.12.13.01:
+Version 2026.12.14.01:
 <strong>New Features & Fixes:</strong><br>
+- Redesigned sidebar UI following WME light/dark theme tokens (<code>--background_default</code>, <code>--surface_default</code>, <code>--content_p1/p2</code>, <code>--primary</code>, <code>--hairline</code>) with the crimson gradient header, Rescan/What's New actions, and collapsible cyan-accented cards.<br>
+- Made inline street-name monitor and translate button theme-aware for WME dark mode.<br>
 - Migrated WME SDK initialization to async mode (<code>mode: 'async'</code>) and awaited all SDK data/map/editing calls.<br>
 - Replaced 200ms DOM polling for Roads layer visibility with SDK <code>trackLayerEvents</code>, <code>wme-layer-visibility-changed</code>, and <code>LayerSwitcher.getWMELayerVisibility</code>.<br>
 - Guarded startup with <code>sdk.State.isReady()</code> and mutations with <code>sdk.Editing.isEditingAllowed()</code>.<br>
@@ -92,9 +94,11 @@ Version 2026.12.13.01:
     scanCounter: null,
     fixAllButton: null,
     resultsContainer: null,
+    progressTrack: null,
     progressBar: null,
     spinner: null,
-    countryDisplay: null, 
+    countryDisplay: null,
+    issuesCount: null,
   };
 
   // Suffix Abbreviation Data — loaded dynamically from Google Sheets
@@ -402,8 +406,8 @@ Version 2026.12.13.01:
 
   function updateCountryDisplay() {
     if (cachedElements.countryDisplay) {
-        cachedElements.countryDisplay.textContent = 
-            `Detected Country: ${detectedCountryName || 'Unknown'} (${detectedCountryCode || '??'})`;
+        cachedElements.countryDisplay.textContent =
+            `${detectedCountryName || 'Unknown'} (${detectedCountryCode || '??'})`;
     }
   }
   
@@ -573,53 +577,100 @@ Version 2026.12.13.01:
 
   let wmernh_valueObserver;
 
-  // Add styles for sidebar panel
+  // Add styles for sidebar panel (WME light/dark theme-aware via WME CSS custom properties)
   function addSidebarStyles() {
+    if (document.getElementById('wme-rnh-styles')) return;
+
     const styles = [
-      '.rnh-container { margin: 10px 5px; }',
-      '.rnh-title { font-weight: bold; margin-bottom: 10px; }',
-      '.rnh-scan-counter { color: #666; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }',
-      '.rnh-spinner { animation: rnh-spin 0.5s infinite linear; }',
+      /* Panel root reset */
+      '.wme-script-panel.wme-rnh-panel { box-sizing: border-box; padding: 4px; font-family: inherit; font-size: 11px; line-height: 1.45; color: var(--content_default, #333333); }',
+      '.wme-rnh-panel *, .wme-rnh-panel *::before, .wme-rnh-panel *::after { box-sizing: border-box; }',
+
+      /* House-standard crimson gradient header */
+      '.wme-rnh-panel .wme-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 9px; margin-bottom: 8px; border-radius: 6px; background: linear-gradient(135deg, #DC143C 0%, #7d0b22 100%); color: #fff; }',
+      '.wme-rnh-panel .wme-header-title { flex: 1 1 auto; min-width: 0; font-size: 12px; font-weight: 700; letter-spacing: .3px; color: #fff; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.wme-rnh-panel .wme-header-title:hover { text-decoration: underline; }',
+      '.wme-rnh-panel .wme-header-version { flex: none; font-size: 9px; font-weight: 500; color: rgba(255,255,255,.9); }',
+      '.wme-rnh-panel .wme-header-actions { display: flex; gap: 4px; flex: none; }',
+      '.wme-rnh-panel .wme-header-actions > button.wme-header-btn { width: 22px; height: 22px; padding: 0; margin: 0; border: none; border-radius: 4px; background: rgba(255,255,255,.15); color: #fff; font-size: 12px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }',
+      '.wme-rnh-panel .wme-header-actions > button.wme-header-btn:hover { background: rgba(255,255,255,.28); }',
+      '.wme-rnh-panel .wme-header-actions > button.wme-header-btn:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }',
+
+      /* Collapsible cards with cyan left accent bar */
+      '.wme-rnh-panel .wme-card { padding: 0; margin-bottom: 8px; border: 1px solid var(--hairline, #dadce0); border-radius: 6px; background: var(--background_default, #ffffff); overflow: hidden; }',
+      '.wme-rnh-panel .wme-card-header { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--hairline, #dadce0); border-left: 3px solid #29B6F6; background: var(--surface_default, #f8f9fa); cursor: pointer; user-select: none; }',
+      '.wme-rnh-panel .wme-card-header:hover .wme-card-title { text-decoration: underline; }',
+      '.wme-rnh-panel .wme-card-header:focus-visible { outline: 2px solid var(--primary, #0073e6); outline-offset: -2px; }',
+      '.wme-rnh-panel .wme-caret { flex: none; width: 10px; text-align: center; font-size: 10px; line-height: 1; color: #29B6F6; }',
+      '.wme-rnh-panel .wme-card-title { flex: 1 1 auto; min-width: 0; font-size: 11px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; color: var(--content_p1, #202124); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.wme-rnh-panel .wme-card-count { flex: none; font-size: 10px; font-weight: 600; color: var(--content_p2, #5f6368); }',
+      '.wme-rnh-panel .wme-card-body { padding: 8px; }',
+      '.wme-rnh-panel .wme-card-collapsed > .wme-card-header { border-bottom: none; }',
+      '.wme-rnh-panel .wme-card-collapsed > .wme-card-body { display: none; }',
+
+      /* Native checkbox rows (compound selector to beat WME global input rules) */
+      '.wme-rnh-panel .wme-layer-row { display: flex; align-items: center; gap: 8px; min-height: 20px; margin: 0 0 4px; padding: 2px 4px; border-radius: 4px; }',
+      '.wme-rnh-panel .wme-layer-row:hover { background: var(--surface_default, #f8f9fa); }',
+      '.wme-rnh-panel .wme-layer-row:last-child { margin-bottom: 0; }',
+      '.wme-rnh-panel .wme-layer-row.rnh-nested-row { margin-left: 18px; }',
+      '.wme-rnh-panel .wme-layer-row > input.wme-checkbox { flex: 0 0 auto; box-sizing: border-box; width: 14px !important; height: 14px !important; min-width: 14px; margin: 0 !important; padding: 0 !important; cursor: pointer; accent-color: var(--primary, #0073e6); }',
+      '.wme-rnh-panel .wme-layer-label { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 11px; line-height: 1.3; color: var(--content_p1, #202124); cursor: pointer; user-select: none; }',
+      '.wme-rnh-panel .wme-layer-row > input.wme-checkbox:disabled { cursor: not-allowed; }',
+      '.wme-rnh-panel .wme-layer-row > input.wme-checkbox:disabled + .wme-layer-label { color: var(--content_p3, #a0a0a0); cursor: not-allowed; }',
+
+      /* Highlight color picker row */
+      '.wme-rnh-panel .rnh-color-picker-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; padding: 4px; border-top: 1px solid var(--hairline, #dadce0); }',
+      '.wme-rnh-panel .rnh-color-picker-label { flex: 1 1 auto; margin: 0; font-size: 11px; font-weight: 600; color: var(--content_p1, #202124); }',
+      '.wme-rnh-panel .rnh-color-picker-row > input.rnh-color-picker-input { flex: none; width: 32px !important; height: 22px !important; margin: 0 !important; padding: 1px !important; border: 1px solid var(--hairline, #dadce0); border-radius: 4px; background: var(--surface_default, #f8f9fa); cursor: pointer; }',
+      '.wme-rnh-panel .rnh-color-hex { flex: none; font-size: 10px; font-weight: 600; color: var(--content_p2, #5f6368); min-width: 52px; text-align: right; }',
+
+      /* Scan status & progress bar */
+      '.wme-rnh-panel .rnh-scan-counter { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 11px; color: var(--content_p2, #5f6368); }',
+      '.wme-rnh-panel .rnh-spinner { animation: rnh-spin 0.6s infinite linear; color: var(--primary, #0073e6); }',
       '@keyframes rnh-spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }',
-      '.rnh-progress-bar { width: 1%; height: 8px; background-color: #4CAF50; margin-bottom: 10px; border: 1px solid #333; transition: width 0.3s ease; display: none; }',
-      '.rnh-results { max-height: 525px; overflow-y: auto; }',
-      '.rnh-segment-item { padding: 8px; margin-bottom: 5px; border: 1px solid #ddd; border-radius: 4px; background: #f9f9f9; cursor: pointer; }',
-      '.rnh-segment-item:hover { background: #f0f0f0; border-color: #999; }',
-      '.rnh-segment-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }',
-      '.rnh-segment-id { font-size: 11px; color: #666; cursor: pointer; }',
-      '.rnh-segment-id:hover { color: #0066cc; text-decoration: underline; }',
-      '.rnh-road-type { font-size: 11px; color: #666; background: #e0e0e0; padding: 2px 6px; border-radius: 3px; }',
-      '.rnh-name-row { margin-bottom: 3px; font-size: 12px; }',
-      '.rnh-name-label { font-weight: bold; color: #555; min-width: 40px; display: inline-block; }',
-      '.rnh-current-name { color: #d32f2f; }',
-      '.rnh-suggested-name { color: #388e3c; }',
-      '.rnh-fix-button { padding: 4px 8px; font-size: 11px; background: #4CAF50; color: white; border: none; border-radius: 3px; cursor: pointer; }',
-      '.rnh-fix-button:hover { background: #45a049; }',
-      '.rnh-fix-button:disabled { background: #ccc; cursor: not-allowed; }',
-      '.rnh-select-button { padding: 4px 8px; font-size: 11px; background: #2196F3; color: white; border: none; border-radius: 3px; cursor: pointer; margin-left: 4px; }',
-      '.rnh-select-button:hover { background: #0b7dda; }',
-      '.rnh-select-button:disabled { background: #ccc; cursor: not-allowed; }',
-      '.rnh-fix-all-button { width: 100%; padding: 8px; margin-bottom: 10px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; }',
-      '.rnh-fix-all-button:hover { background: #1976D2; }',
-      '.rnh-fix-all-button:disabled { background: #ccc; cursor: not-allowed; }',
-      '.rnh-no-issues { text-align: center; color: #4CAF50; padding: 20px; font-weight: bold; }',
-      '.rnh-alt-names { margin-top: 5px; padding-left: 10px; border-left: 2px solid #ddd; }',
-      '.rnh-complete-icon { color: #4CAF50; }',
-      '.rnh-button-container { margin-bottom: 10px; }',
-      '.rnh-preview-container { margin-bottom: 1px; display: flex; align-items: center; gap: 5px; }',
-      '.rnh-preview-checkbox { margin: 0; }',
-      '.rnh-preview-label { margin: 0; font-size: 13px; cursor: pointer; }',
-      '.rnh-alt-names-container { margin-left: 24px; margin-top: 2px; display: flex; align-items: center; gap: 5px; }',
-      '.rnh-preview-alt-names-checkbox { margin: 0; }',
-      '.rnh-preview-alt-names-label { margin: 0; font-size: 12px; cursor: pointer; color: inherit; }',
-      '.rnh-preview-alt-names-checkbox:disabled + .rnh-preview-alt-names-label { color: #666; cursor: not-allowed; }',
-      '.rnh-color-picker-container { margin-bottom: 10px; display: flex; align-items: center; gap: 4px; }',
-      '.rnh-color-picker-label  { font-size: 11px; font-weight: bold; min-width: 85px; }',
-      '.rnh-color-picker-input  { cursor: pointer; border: 1px solid #ccc; border-radius: 3px; height: 24px; width: 40px; padding: 1px; }',
-      '.rnh-color-hex           { font-size: 11px; color: #666; font-family: monospace; }',
+      '.wme-rnh-panel .rnh-complete-icon { color: #689F38; }',
+      '.wme-rnh-panel .rnh-progress-track { width: 100%; height: 6px; margin-bottom: 8px; border-radius: 3px; background: var(--surface_variant, #f0f1f3); border: 1px solid var(--hairline, #dadce0); overflow: hidden; display: none; }',
+      '.wme-rnh-panel .rnh-progress-bar { width: 1%; height: 100%; background: var(--primary, #0073e6); transition: width 0.2s ease; }',
+
+      /* Buttons */
+      '.wme-rnh-panel button.wme-btn { display: block; width: 100%; padding: 7px 12px; margin: 0 0 8px; border: none; border-radius: 6px; font-size: 11px; font-weight: 600; line-height: 1.2; text-align: center; color: var(--on_primary, #ffffff); cursor: pointer; transition: background-color .15s, opacity .15s; }',
+      '.wme-rnh-panel button.wme-btn:disabled { opacity: .45; cursor: not-allowed; }',
+      '.wme-rnh-panel button.wme-btn-primary { background: var(--primary, #0073e6); }',
+      '.wme-rnh-panel button.wme-btn-primary:hover:not(:disabled) { background: var(--primary_variant, #0052a3); }',
+
+      /* Results list & banners */
+      '.wme-rnh-panel .rnh-results { max-height: 480px; overflow-y: auto; }',
+      '.wme-rnh-panel .rnh-results-banner { padding: 6px 8px; margin-bottom: 8px; border-radius: 4px; border-left: 3px solid #29B6F6; background: var(--surface_default, #f8f9fa); color: var(--content_p2, #5f6368); font-size: 11px; font-weight: 600; }',
+      '.wme-rnh-panel .rnh-results-warning { padding: 6px 8px; margin-bottom: 8px; border-radius: 4px; border: 1px solid #b26a00; background: var(--surface_default, #f8f9fa); color: #b26a00; font-size: 11px; text-align: center; }',
+      '.wme-rnh-panel .rnh-results-error { padding: 14px 8px; text-align: center; color: #D32F2F; font-size: 11px; font-weight: 600; }',
+      '.wme-rnh-panel .rnh-no-issues { padding: 16px 8px; text-align: center; color: #689F38; font-size: 11px; font-weight: 600; }',
+
+      /* Segment issue cards */
+      '.wme-rnh-panel .rnh-segment-item { padding: 8px; margin-bottom: 6px; border: 1px solid var(--hairline, #dadce0); border-radius: 6px; background: var(--background_default, #ffffff); transition: background-color .15s, border-color .15s; }',
+      '.wme-rnh-panel .rnh-segment-item:hover { background: var(--surface_default, #f8f9fa); border-color: var(--primary, #0073e6); }',
+      '.wme-rnh-panel .rnh-segment-item:last-child { margin-bottom: 0; }',
+      '.wme-rnh-panel .rnh-segment-header { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }',
+      '.wme-rnh-panel .rnh-segment-id { font-size: 11px; font-weight: 600; color: var(--content_p2, #5f6368); cursor: pointer; }',
+      '.wme-rnh-panel .rnh-segment-id:hover { color: var(--primary, #0073e6); text-decoration: underline; }',
+      '.wme-rnh-panel .rnh-road-type { font-size: 10px; font-weight: 600; color: var(--content_p2, #5f6368); background: var(--surface_variant, #f0f1f3); padding: 2px 6px; border-radius: 4px; white-space: nowrap; }',
+      '.wme-rnh-panel .rnh-name-row { margin-bottom: 4px; font-size: 11px; line-height: 1.35; word-break: break-word; }',
+      '.wme-rnh-panel .rnh-name-label { font-weight: 600; color: var(--content_p2, #5f6368); min-width: 40px; display: inline-block; }',
+      '.wme-rnh-panel .rnh-current-name { color: #D32F2F; font-weight: 500; }',
+      '.wme-rnh-panel .rnh-name-arrow { color: var(--content_p3, #a0a0a0); }',
+      '.wme-rnh-panel .rnh-suggested-name { color: #689F38; font-weight: 600; }',
+      '.wme-rnh-panel .rnh-segment-actions { display: flex; gap: 6px; margin-top: 6px; }',
+      '.wme-rnh-panel .rnh-segment-actions > button.rnh-fix-button { padding: 4px 10px; font-size: 11px; font-weight: 600; background: #689F38; color: #fff; border: none; border-radius: 4px; cursor: pointer; transition: background-color .15s; }',
+      '.wme-rnh-panel .rnh-segment-actions > button.rnh-fix-button:hover:not(:disabled) { background: #8BC34A; }',
+      '.wme-rnh-panel .rnh-segment-actions > button.rnh-fix-button:disabled { opacity: .45; cursor: not-allowed; }',
+      '.wme-rnh-panel .rnh-segment-actions > button.rnh-select-button { padding: 4px 10px; font-size: 11px; font-weight: 600; background: var(--primary, #0073e6); color: var(--on_primary, #ffffff); border: none; border-radius: 4px; cursor: pointer; transition: background-color .15s; }',
+      '.wme-rnh-panel .rnh-segment-actions > button.rnh-select-button:hover:not(:disabled) { background: var(--primary_variant, #0052a3); }',
+      '.wme-rnh-panel .rnh-segment-actions > button.rnh-select-button:disabled { opacity: .45; cursor: not-allowed; }',
     ].join('\n');
 
-    GM_addStyle(styles);
+    const styleEl = document.createElement('style');
+    styleEl.id = 'wme-rnh-styles';
+    styleEl.textContent = styles;
+    document.head.appendChild(styleEl);
   }
 
   function wmernh_init() {
@@ -714,7 +765,7 @@ Version 2026.12.13.01:
     // Build button HTML conditionally: only show translate button if translation is active for this country
     let translateBtnHtml = '';
     if (translationActive) {
-      translateBtnHtml = `<button id="WMERNH_translate_btn" title="This will add translated name as Alt name." style="margin-left:8px;display:flex;align-items:center;gap:2px;padding:2px 6px;font-size:13px;border:1px solid #bbb;border-radius:4px;cursor:pointer;">
+      translateBtnHtml = `<button id="WMERNH_translate_btn" type="button" title="This will add translated name as Alt name.">
         <i class="fa fa-language" aria-hidden="true" style="font-size:14px;"></i>
         ${translateBtnLabel}
       </button>`;
@@ -1034,25 +1085,30 @@ Version 2026.12.13.01:
       });
     }
 
-    const css = [
-      '.status-text-container {width: calc(100% + ' +
-        (document.querySelector('#edit-panel .address-edit-card .street-name-row .tts-playback') ? document.querySelector('#edit-panel .address-edit-card .street-name-row .tts-playback').offsetWidth : 0) +
-																											   
-				
-        'px); display: flex; flex-direction: column-reverse;}',
-      '#WMERNH_container {display: flex; align-items: center; flex-grow: 1; margin-top: var(--wz-label-margin, 8px); padding: 0 2px; border-radius: 5px; background: #ffffff; color: #ffffff; gap: 5px; cursor: default; transition: background 0.25s linear, color 0.25s linear; font-size: 0.9em;}',
-      '#WMERNH_output {color: #000000; white-space: pre-wrap; flex-grow: 1;}',
-      '.WMERNH_icon {display: inline-flex; padding: 2px; height: 12px; background: rgba(0,0,0,0.5); border-radius: 3px; flex-shrink: 0; margin-right: 5px;}',
-      '.WMERNH_icon svg {height: 100%;}',
-      '#WMERNH_container.info {background: #e0f2fe; color: #e0f2fe;}',
-      '#WMERNH_container.check {background: #fef3c7; color: #fef3c7; cursor: pointer;}',
-      '#WMERNH_container.check:hover {background: #fde68a; color: #fde68a;}',
-      '#WMERNH_container.valid {background: #d1fae5; color: #d1fae5;}',
-    ].join(' ');
-    const styleElement = document.createElement('style');
-    styleElement.type = 'text/css';
-    styleElement.textContent = css;
-    element.shadowRoot.appendChild(styleElement);
+    if (!element.shadowRoot.getElementById('wme-rnh-monitor-styles')) {
+      const css = [
+        '.status-text-container {width: calc(100% + ' +
+          (document.querySelector('#edit-panel .address-edit-card .street-name-row .tts-playback') ? document.querySelector('#edit-panel .address-edit-card .street-name-row .tts-playback').offsetWidth : 0) +
+          'px); display: flex; flex-direction: column-reverse;}',
+        '#WMERNH_container {display: flex; align-items: center; flex-grow: 1; margin-top: var(--wz-label-margin, 8px); padding: 3px 6px; border: 1px solid var(--hairline, #dadce0); border-radius: 5px; background: var(--surface_default, #f8f9fa); color: var(--content_p1, #202124); gap: 5px; cursor: default; transition: background 0.2s linear, color 0.2s linear; font-size: 0.9em;}',
+        '#WMERNH_output {color: var(--content_p1, #202124); white-space: pre-wrap; flex-grow: 1;}',
+        '.WMERNH_icon {display: inline-flex; padding: 2px; height: 12px; background: rgba(0,0,0,0.45); color: #ffffff; border-radius: 3px; flex-shrink: 0; margin-right: 4px;}',
+        '.WMERNH_icon svg {height: 100%;}',
+        '#WMERNH_translate_btn {margin-left: 8px; display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; font-family: inherit; font-size: 12px; font-weight: 600; background: var(--surface_default, #f8f9fa); color: var(--content_p1, #202124); border: 1px solid var(--hairline, #dadce0); border-radius: 4px; cursor: pointer; flex-shrink: 0;}',
+        '#WMERNH_translate_btn:hover:not(:disabled) {background: var(--surface_variant, #f0f1f3); border-color: var(--primary, #0073e6);}',
+        '#WMERNH_translate_btn:disabled {opacity: 0.5; cursor: not-allowed;}',
+        '#WMERNH_container.info {background: #e0f2fe; border-color: #7dd3fc;}',
+        '#WMERNH_container.check {background: #fef3c7; border-color: #fcd34d; cursor: pointer;}',
+        '#WMERNH_container.check:hover {background: #fde68a;}',
+        '#WMERNH_container.valid {background: #d1fae5; border-color: #6ee7b7;}',
+        '#WMERNH_container.info #WMERNH_output, #WMERNH_container.check #WMERNH_output, #WMERNH_container.valid #WMERNH_output {color: #202124;}',
+      ].join(' ');
+      const styleElement = document.createElement('style');
+      styleElement.id = 'wme-rnh-monitor-styles';
+      styleElement.type = 'text/css';
+      styleElement.textContent = css;
+      element.shadowRoot.appendChild(styleElement);
+    }
 
     if (wmernh_valueObserver) {
       wmernh_valueObserver.disconnect();
@@ -1395,57 +1451,138 @@ Version 2026.12.13.01:
       tabLabel.textContent = 'RNH';
       tabLabel.title = `${scriptName}`;
 
-      // Create main container
+      // Helper to build a collapsible card with persisted state and keyboard accessibility
+      const createCollapsibleCard = (titleText, storageKey, countText = '') => {
+        const card = document.createElement('div');
+        card.className = 'wme-card wme-card-collapsible';
+
+        const isCollapsed = localStorage.getItem(storageKey) === 'true';
+        if (isCollapsed) card.classList.add('wme-card-collapsed');
+
+        const header = document.createElement('div');
+        header.className = 'wme-card-header';
+        header.setAttribute('role', 'button');
+        header.tabIndex = 0;
+        header.setAttribute('aria-expanded', String(!isCollapsed));
+
+        const caret = document.createElement('span');
+        caret.className = 'wme-caret';
+        caret.textContent = isCollapsed ? '▸' : '▾';
+
+        const cardTitle = document.createElement('span');
+        cardTitle.className = 'wme-card-title';
+        cardTitle.textContent = titleText;
+
+        const cardCount = document.createElement('span');
+        cardCount.className = 'wme-card-count';
+        cardCount.textContent = countText;
+
+        header.appendChild(caret);
+        header.appendChild(cardTitle);
+        header.appendChild(cardCount);
+
+        const body = document.createElement('div');
+        body.className = 'wme-card-body';
+
+        const toggle = () => {
+          const collapsed = card.classList.toggle('wme-card-collapsed');
+          caret.textContent = collapsed ? '▸' : '▾';
+          header.setAttribute('aria-expanded', String(!collapsed));
+          localStorage.setItem(storageKey, String(collapsed));
+        };
+        header.addEventListener('click', toggle);
+        header.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            toggle();
+          }
+        });
+
+        card.appendChild(header);
+        card.appendChild(body);
+        return { card, body, countEl: cardCount };
+      };
+
+      // Create main panel root
       const container = document.createElement('div');
-      container.className = 'rnh-container';
+      container.className = 'wme-script-panel wme-rnh-panel';
 
-      // Title
-      const title = document.createElement('wz-overline');
-      title.textContent = `${scriptName}`;
-      title.style.marginBottom = '10px';
-      container.appendChild(title);
+      // Crimson gradient script heading
+      const panelHeader = document.createElement('div');
+      panelHeader.className = 'wme-header';
 
-      // Version
-      const version = document.createElement('wz-label');
-      version.textContent = `Version ${scriptVersion}`;
-      version.style.marginBottom = '10px';
-      container.appendChild(version);
+      const headerTitle = document.createElement('a');
+      headerTitle.className = 'wme-header-title';
+      headerTitle.href = forumURL;
+      headerTitle.target = '_blank';
+      headerTitle.rel = 'noopener noreferrer';
+      headerTitle.textContent = `${scriptName}`;
+      headerTitle.title = `${scriptName}`;
 
-      // Detected Country
-      // const topCountry = sdk.DataModel.Countries.getTopCountry();
-      // if (topCountry && topCountry.abbr) {
-      //   detectedCountryName = topCountry.name;  // e.g., "India"
-      // }
-      const countryDisplay = document.createElement('wz-label');
-      countryDisplay.textContent = `Detected Country: ${detectedCountryName || 'Unknown'} (${detectedCountryCode || '??'})`;
-      cachedElements.countryDisplay = countryDisplay;   // ← store for later updates
-      countryDisplay.style.marginBottom = '10px';
-      container.appendChild(countryDisplay);
+      const headerVersion = document.createElement('span');
+      headerVersion.className = 'wme-header-version';
+      headerVersion.textContent = `v${scriptVersion}`;
 
-      // Preview checkbox
-      const previewContainer = document.createElement('div');
-      previewContainer.className = 'rnh-preview-container';
+      const headerActions = document.createElement('span');
+      headerActions.className = 'wme-header-actions';
+
+      const rescanBtn = document.createElement('button');
+      rescanBtn.type = 'button';
+      rescanBtn.className = 'wme-header-btn';
+      rescanBtn.title = 'Rescan on-screen segments';
+      rescanBtn.textContent = '↻';
+      rescanBtn.addEventListener('click', () => scanRoadNames());
+
+      const infoBtn = document.createElement('button');
+      infoBtn.type = 'button';
+      infoBtn.className = 'wme-header-btn';
+      infoBtn.title = "What's new";
+      infoBtn.textContent = 'ⓘ';
+      infoBtn.addEventListener('click', () => {
+        if (WazeToastr?.Interface?.ShowScriptUpdate) {
+          WazeToastr.Interface.ShowScriptUpdate(scriptName, scriptVersion, updateMessage, downloadUrl, forumURL);
+        }
+      });
+
+      headerActions.appendChild(rescanBtn);
+      headerActions.appendChild(infoBtn);
+      panelHeader.appendChild(headerTitle);
+      panelHeader.appendChild(headerVersion);
+      panelHeader.appendChild(headerActions);
+      container.appendChild(panelHeader);
+
+      // Card 1: Settings & Preview (country badge displayed on the right of card header)
+      const settingsCard = createCollapsibleCard(
+        'Settings & Preview',
+        'wme-rnh-card-settings-collapsed',
+        `${detectedCountryName || 'Unknown'} (${detectedCountryCode || '??'})`,
+      );
+      cachedElements.countryDisplay = settingsCard.countEl;
+
+      // Preview checkbox row
+      const previewRow = document.createElement('div');
+      previewRow.className = 'wme-layer-row';
       const previewCheckbox = document.createElement('input');
       previewCheckbox.type = 'checkbox';
       previewCheckbox.id = 'rnh-preview-checkbox';
-      previewCheckbox.className = 'rnh-preview-checkbox';
+      previewCheckbox.className = 'wme-checkbox';
       previewCheckbox.checked = previewEnabled;
       previewCheckbox.onchange = onPreviewChanged;
       const previewLabel = document.createElement('label');
       previewLabel.htmlFor = 'rnh-preview-checkbox';
-      previewLabel.className = 'rnh-preview-label';
+      previewLabel.className = 'wme-layer-label';
       previewLabel.textContent = 'Preview (highlight segments with issues)';
-      previewContainer.appendChild(previewCheckbox);
-      previewContainer.appendChild(previewLabel);
-      container.appendChild(previewContainer);
+      previewRow.appendChild(previewCheckbox);
+      previewRow.appendChild(previewLabel);
+      settingsCard.body.appendChild(previewRow);
 
-      // Preview alternative names checkbox (nested under preview)
-      const altNamesContainer = document.createElement('div');
-      altNamesContainer.className = 'rnh-alt-names-container';
+      // Preview alternative names checkbox row (nested under preview)
+      const altNamesRow = document.createElement('div');
+      altNamesRow.className = 'wme-layer-row rnh-nested-row';
       const altNamesCheckbox = document.createElement('input');
       altNamesCheckbox.type = 'checkbox';
       altNamesCheckbox.id = 'rnh-preview-alt-names-checkbox';
-      altNamesCheckbox.className = 'rnh-preview-alt-names-checkbox';
+      altNamesCheckbox.className = 'wme-checkbox';
       const localStorageKey = `wme-rnh-preview-alt-names-enabled-${detectedCountryCode}`;
       const savedState = localStorage.getItem(localStorageKey);
       previewAltNamesEnabled = savedState !== null ? savedState === 'true' : wmernh_checkAltNamesDefault;
@@ -1454,18 +1591,19 @@ Version 2026.12.13.01:
       altNamesCheckbox.disabled = !previewEnabled; // Disable if preview is not enabled
       const altNamesLabel = document.createElement('label');
       altNamesLabel.htmlFor = 'rnh-preview-alt-names-checkbox';
-      altNamesLabel.className = 'rnh-preview-alt-names-label';
+      altNamesLabel.className = 'wme-layer-label';
       altNamesLabel.textContent = 'Also preview alternative names';
-      altNamesContainer.appendChild(altNamesCheckbox);
-      altNamesContainer.appendChild(altNamesLabel);
-      container.appendChild(altNamesContainer);
+      altNamesRow.appendChild(altNamesCheckbox);
+      altNamesRow.appendChild(altNamesLabel);
+      settingsCard.body.appendChild(altNamesRow);
 
-      // Color picker for highlight layer (below preview options)
-      const colorPickerContainer = document.createElement('div');
-      colorPickerContainer.className = 'rnh-color-picker-container';
+      // Color picker row for highlight layer
+      const colorPickerRow = document.createElement('div');
+      colorPickerRow.className = 'rnh-color-picker-row';
       const colorPickerLabel = document.createElement('label');
+      colorPickerLabel.htmlFor = 'rnh-color-picker';
       colorPickerLabel.className = 'rnh-color-picker-label';
-      colorPickerLabel.textContent = 'Highlight Color:';
+      colorPickerLabel.textContent = 'Highlight Color';
       const colorPickerInput = document.createElement('input');
       colorPickerInput.type = 'color';
       colorPickerInput.id = 'rnh-color-picker';
@@ -1475,48 +1613,57 @@ Version 2026.12.13.01:
       const colorHexDisplay = document.createElement('span');
       colorHexDisplay.className = 'rnh-color-hex';
       colorHexDisplay.textContent = highlightStyle.color.toUpperCase();
-      
+
       // Update hex display when color changes
       colorPickerInput.addEventListener('input', (e) => {
         colorHexDisplay.textContent = e.target.value.toUpperCase();
       });
-      
-      colorPickerContainer.appendChild(colorPickerLabel);
-      colorPickerContainer.appendChild(colorPickerInput);
-      colorPickerContainer.appendChild(colorHexDisplay);
-      container.appendChild(colorPickerContainer);
+
+      colorPickerRow.appendChild(colorPickerLabel);
+      colorPickerRow.appendChild(colorPickerInput);
+      colorPickerRow.appendChild(colorHexDisplay);
+      settingsCard.body.appendChild(colorPickerRow);
+
+      container.appendChild(settingsCard.card);
+
+      // Card 2: Road Name Issues
+      const issuesCard = createCollapsibleCard('Road Name Issues', 'wme-rnh-card-issues-collapsed', '0');
+      cachedElements.issuesCount = issuesCard.countEl;
 
       // Scan counter
       const scanCounter = document.createElement('div');
       scanCounter.className = 'rnh-scan-counter';
       scanCounter.innerHTML = '<i class="fa fa-check-circle rnh-complete-icon"></i><span>Scanned: 0 segments</span>';
-      container.appendChild(scanCounter);
+      issuesCard.body.appendChild(scanCounter);
       cachedElements.scanCounter = scanCounter;
 
-      // Progress bar
+      // Progress bar track + fill
+      const progressTrack = document.createElement('div');
+      progressTrack.className = 'rnh-progress-track';
       const progressBar = document.createElement('div');
       progressBar.className = 'rnh-progress-bar';
-      container.appendChild(progressBar);
+      progressTrack.appendChild(progressBar);
+      issuesCard.body.appendChild(progressTrack);
+      cachedElements.progressTrack = progressTrack;
       cachedElements.progressBar = progressBar;
 
       // Fix All button
-      const buttonContainer = document.createElement('div');
-      buttonContainer.className = 'rnh-button-container';
       const fixAllButton = document.createElement('button');
-      fixAllButton.className = 'rnh-fix-all-button';
+      fixAllButton.type = 'button';
+      fixAllButton.className = 'wme-btn wme-btn-primary rnh-fix-all-button';
       fixAllButton.textContent = 'Fix All Names';
       fixAllButton.disabled = true;
       fixAllButton.onclick = fixAllNames;
-      buttonContainer.appendChild(fixAllButton);
-      container.appendChild(buttonContainer);
+      issuesCard.body.appendChild(fixAllButton);
       cachedElements.fixAllButton = fixAllButton;
 
       // Results container
       const resultsContainer = document.createElement('div');
       resultsContainer.className = 'rnh-results';
-      container.appendChild(resultsContainer);
+      issuesCard.body.appendChild(resultsContainer);
       cachedElements.resultsContainer = resultsContainer;
 
+      container.appendChild(issuesCard.card);
       tabPane.appendChild(container);
 
       // Register event handlers and store subscriptions for cleanup
@@ -1840,7 +1987,7 @@ Version 2026.12.13.01:
 
       // Show error message to user
       if (cachedElements.resultsContainer) {
-        cachedElements.resultsContainer.innerHTML = `<div style="text-align: center; color: #d32f2f; padding: 20px;">⚠️ Error scanning segments. Please try again.</div>`;
+        cachedElements.resultsContainer.innerHTML = `<div class="rnh-results-error">⚠️ Error scanning segments. Please try again.</div>`;
       }
     } finally {
       isScanning = false;
@@ -2030,6 +2177,7 @@ Version 2026.12.13.01:
   }
 
   function updateProgress(show, percent = 1) {
+    const progressTrack = cachedElements.progressTrack;
     const progressBar = cachedElements.progressBar;
     const scanCounter = cachedElements.scanCounter;
 
@@ -2038,13 +2186,13 @@ Version 2026.12.13.01:
     const spinner = scanCounter.querySelector('i');
 
     if (show) {
-      progressBar.style.display = 'block';
+      if (progressTrack) progressTrack.style.display = 'block';
       progressBar.style.width = Math.max(percent, 1) + '%';
       if (spinner) {
         spinner.className = 'fa fa-spinner rnh-spinner';
       }
     } else {
-      progressBar.style.display = 'none';
+      if (progressTrack) progressTrack.style.display = 'none';
       if (spinner) {
         spinner.className = 'fa fa-check-circle rnh-complete-icon';
       }
@@ -2075,10 +2223,12 @@ Version 2026.12.13.01:
     if (scannedSegments.length === 0) {
       resultsContainer.innerHTML = '<div class="rnh-no-issues">✓ No issues found!</div>';
       if (fixAllButton) fixAllButton.disabled = true;
+      if (cachedElements.issuesCount) cachedElements.issuesCount.textContent = '0';
       return;
     }
 
     if (fixAllButton) fixAllButton.disabled = false;
+    if (cachedElements.issuesCount) cachedElements.issuesCount.textContent = `${scannedSegments.length}`;
 
     if (!cachedRoadTypesMap) {
       const roadTypes = await sdk.DataModel.Segments.getRoadTypes();
@@ -2087,11 +2237,11 @@ Version 2026.12.13.01:
 
     // Add header showing what issues are being displayed
     const headerDiv = document.createElement('div');
-    headerDiv.style.cssText = 'background: #f5f5f5; padding: 8px; margin-bottom: 10px; border-radius: 4px; font-size: 12px; color: #666; font-weight: bold;';
+    headerDiv.className = 'rnh-results-banner';
     if (previewAltNamesEnabled) {
-      headerDiv.textContent = '📋 Showing: Primary names + Alternative names';
+      headerDiv.textContent = 'Showing: Primary names + Alternative names';
     } else {
-      headerDiv.textContent = '📋 Showing: Primary names only';
+      headerDiv.textContent = 'Showing: Primary names only';
     }
     resultsContainer.appendChild(headerDiv);
 
@@ -2101,7 +2251,7 @@ Version 2026.12.13.01:
 
     if (hiddenCount > 0) {
       const warningDiv = document.createElement('div');
-      warningDiv.style.cssText = 'text-align: center; color: #ff9800; padding: 10px; background: #fff3e0; margin-bottom: 10px; border-radius: 4px; font-size: 12px;';
+      warningDiv.className = 'rnh-results-warning';
       warningDiv.textContent = `⚠️ Showing ${displaySegments.length} of ${scannedSegments.length} segments (limited for performance). Fix these first, then rescan.`;
       resultsContainer.appendChild(warningDiv);
     }
@@ -2160,6 +2310,7 @@ Version 2026.12.13.01:
         current.textContent = issue.current;
 
         const arrow = document.createElement('span');
+        arrow.className = 'rnh-name-arrow';
         arrow.textContent = ' → ';
 
         const suggested = document.createElement('span');
@@ -2174,8 +2325,12 @@ Version 2026.12.13.01:
         item.appendChild(nameRow);
       });
 
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'rnh-segment-actions';
+
       // Fix button
       const fixButton = document.createElement('button');
+      fixButton.type = 'button';
       fixButton.className = 'rnh-fix-button';
       fixButton.textContent = 'Fix';
       fixButton.onclick = () => {
@@ -2183,17 +2338,19 @@ Version 2026.12.13.01:
         const issueTypeFilter = previewAltNamesEnabled ? ['primary', 'alt'] : ['primary'];
         fixSegmentNames(segment, issueTypeFilter);
       };
-      item.appendChild(fixButton);
+      actionsRow.appendChild(fixButton);
 
       // Select button
       const selectButton = document.createElement('button');
+      selectButton.type = 'button';
       selectButton.className = 'rnh-select-button';
       selectButton.textContent = 'Select';
       selectButton.onclick = () => {
         selectSegment(segment.id);
       };
-      item.appendChild(selectButton);
+      actionsRow.appendChild(selectButton);
 
+      item.appendChild(actionsRow);
       resultsContainer.appendChild(item);
     });
 
@@ -2721,8 +2878,10 @@ Version 2026.12.13.01:
   }
   /*
 Changelog:
-Version 2026.12.13.01:
+Version 2026.12.14.01:
 <strong>New Features & Fixes:</strong><br>
+- Redesigned sidebar UI following WME light/dark theme tokens with crimson gradient header, Rescan/What's New actions, and collapsible cyan-accented cards.<br>
+- Made inline street-name monitor and translate button theme-aware for WME dark mode.<br>
 - Migrated WME SDK initialization to async mode (mode: 'async') and awaited all SDK data/map/editing calls.<br>
 - Replaced 200ms DOM polling for Roads layer visibility with SDK trackLayerEvents, wme-layer-visibility-changed, and LayerSwitcher.getWMELayerVisibility.<br>
 - Guarded startup with sdk.State.isReady() and mutations with sdk.Editing.isEditingAllowed().<br>
