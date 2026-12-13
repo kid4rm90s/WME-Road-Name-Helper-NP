@@ -1,14 +1,16 @@
 // ==UserScript==
 // @name            WME Road Name Helper NP Beta
 // @description     Check suffix and common word abbreviations without leaving WME
-// @version         2026.10.06.02
+// @version         2026.12.13.01
 // @author          Kid4rm90s
 // @license         MIT
 // @match           *://*.waze.com/*editor*
 // @exclude         *://*.waze.com/user/editor*
+// @exclude         *://*.waze.com/editor/sdk*
 // @connect         greasyfork.org
 // @grant           GM_xmlhttpRequest
 // @grant           GM_addStyle
+// @grant           unsafeWindow
 // @connect         translate.googleapis.com
 // @connect         raw.githubusercontent.com
 // @connect         docs.google.com
@@ -24,14 +26,13 @@
 (function () {
   ('use strict');
   const updateMessage = `
-Version 2026.10.06.02:
+Version 2026.12.13.01:
 <strong>New Features & Fixes:</strong><br>
-- Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
-- Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
-- Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
-- preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
-- Fixed issue where typed primary name is missing when translation button is clicked, causing name null error <br>
-- Various bug fixes and improvements.<br>
+- Migrated WME SDK initialization to async mode (<code>mode: 'async'</code>) and awaited all SDK data/map/editing calls.<br>
+- Replaced 200ms DOM polling for Roads layer visibility with SDK <code>trackLayerEvents</code>, <code>wme-layer-visibility-changed</code>, and <code>LayerSwitcher.getWMELayerVisibility</code>.<br>
+- Guarded startup with <code>sdk.State.isReady()</code> and mutations with <code>sdk.Editing.isEditingAllowed()</code>.<br>
+- Fixed event/timer unsubscription in <code>cleanup()</code>, unique feature IDs in highlight layer, road type caching, and undeclared <code>btnLabel</code>.<br>
+- Simplified segment centering using <code>sdk.Map.centerMapOnGeometry()</code>.<br>
 `;
   const scriptVersion = GM_info.script.version.toString();
   const scriptName = GM_info.script.name;
@@ -79,6 +80,7 @@ Version 2026.10.06.02:
   let previewAltNamesEnabled = localStorage.getItem('wme-rnh-preview-alt-names-enabled') === 'true';
   let wmernh_checkAltNamesDefault = true; // Will be set per-country from sheet
   let roadsLayerVisible = true;
+  let cachedRoadTypesMap = null;
 
   // Sidebar tab label (lets the alert badge open the script tab) + alert badge below Settings
   let sidebarTabLabel = null;
@@ -414,10 +416,10 @@ Version 2026.10.06.02:
           setTimeout(showCountryToast, 250);  // Retry until WazeToastr is ready
       }
   }
-  function detectCountryFromSDK() {
+  async function detectCountryFromSDK() {
     // Step 0: Detect country from WME SDK
     try {
-      const topCountry = sdk.DataModel.Countries.getTopCountry();
+      const topCountry = await sdk.DataModel.Countries.getTopCountry();
       if (topCountry && topCountry.abbr) {
         activeCountryCode = topCountry.abbr;
         detectedCountryCode = topCountry.abbr;  // Use abbr (IN, NP) not id (101, 123)
@@ -444,11 +446,11 @@ Version 2026.10.06.02:
    */
   async function loadCountryData() {
     // Step 1: Fetch Countries sheet to map country code → sheet name
-    let detected = detectCountryFromSDK();
+    let detected = await detectCountryFromSDK();
     let retries = 0;
     while (!detected && retries < 20) {
         await new Promise(r => setTimeout(r, 500));
-        detected = detectCountryFromSDK();
+        detected = await detectCountryFromSDK();
         retries++;
     }
     if (retries > 0) {
@@ -472,8 +474,6 @@ Version 2026.10.06.02:
         console.warn(`[WMERNH] Country "${detectedCountryCode}" not found in Countries sheet, using defaults`);
         WazeToastr.Alerts.warning(scriptName, `Detected country "${detectedCountryCode}" is not configured in Countries sheet. Using defaults. Contact script author to add support for your country.`);
         countryCode = detectedCountryCode;
-        sheetName = detectedCountryCode;
-        btnLabel = `${detectedCountryName} (${detectedCountryAbbr})`;
         sheetName = 'NP';
       }
     } catch (e) {
@@ -929,38 +929,42 @@ Version 2026.10.06.02:
 
         // --- SDK-based alt name update ---
         try {
+          if (typeof sdk.Editing?.isEditingAllowed === 'function' && !(await sdk.Editing.isEditingAllowed())) {
+            WazeToastr.Alerts.warning(`${scriptName}`, 'Editing is currently not allowed in WME.');
+            return;
+          }
           // Get selected segments from SDK
-          const selection = sdk.Editing.getSelection();
+          const selection = await sdk.Editing.getSelection();
           if (!selection || !selection.ids || selection.ids.length === 0) {
             alert('No segment selected!');
             return;
           }
           const segmentId = selection.ids[0];
-          const segment = sdk.DataModel.Segments.getById({ segmentId });
+          const segment = await sdk.DataModel.Segments.getById({ segmentId });
           if (!segment) {
             alert('Selected segment not found!');
             return;
           }
           // Resolve cityId safely (primary street, then alt streets, then top city)
-          const getStreetCityId = (streetId) => {
+          const getStreetCityId = async (streetId) => {
             if (!streetId) return null;
             try {
-              const street = sdk.DataModel.Streets.getById({ streetId });
+              const street = await sdk.DataModel.Streets.getById({ streetId });
               return street && street.cityId ? street.cityId : null;
             } catch (e) {
               return null;
             }
           };
 
-          let cityId = getStreetCityId(segment.primaryStreetId);
+          let cityId = await getStreetCityId(segment.primaryStreetId);
           if (!cityId && Array.isArray(segment.alternateStreetIds)) {
             for (const sid of segment.alternateStreetIds) {
-              cityId = getStreetCityId(sid);
+              cityId = await getStreetCityId(sid);
               if (cityId) break;
             }
           }
           if (!cityId) {
-            const topCity = sdk.DataModel.Cities.getTopCity();
+            const topCity = await sdk.DataModel.Cities.getTopCity();
             cityId = topCity && topCity.id ? topCity.id : null;
           }
           if (!cityId) {
@@ -985,7 +989,7 @@ Version 2026.10.06.02:
             let savedPrimaryName = '';
             if (segment.primaryStreetId) {
               try {
-                const savedPrimary = sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
+                const savedPrimary = await sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
                 savedPrimaryName = savedPrimary && savedPrimary.name ? savedPrimary.name : '';
               } catch (e) {
                 savedPrimaryName = '';
@@ -994,18 +998,18 @@ Version 2026.10.06.02:
             // If the typed name differs from the saved primary, get-or-create the
             // street for the typed value so the rename/new name is preserved.
             if (savedPrimaryName.toLowerCase() !== currentValue.toLowerCase()) {
-              let typedPrimaryStreet = sdk.DataModel.Streets.getStreet({ cityId, streetName: currentValue });
+              let typedPrimaryStreet = await sdk.DataModel.Streets.getStreet({ cityId, streetName: currentValue });
               if (!typedPrimaryStreet) {
-                typedPrimaryStreet = sdk.DataModel.Streets.addStreet({ streetName: currentValue, cityId });
+                typedPrimaryStreet = await sdk.DataModel.Streets.addStreet({ streetName: currentValue, cityId });
               }
               primaryStreetIdForUpdate = typedPrimaryStreet.id;
             }
           }
 
           // Check if alt street with this name already exists
-          let altStreet = sdk.DataModel.Streets.getStreet({ cityId, streetName: translated });
+          let altStreet = await sdk.DataModel.Streets.getStreet({ cityId, streetName: translated });
           if (!altStreet) {
-            altStreet = sdk.DataModel.Streets.addStreet({ streetName: translated, cityId });
+            altStreet = await sdk.DataModel.Streets.addStreet({ streetName: translated, cityId });
           }
           // Add to alternateStreetIds if not already present
           let alternateStreetIds = Array.isArray(segment.alternateStreetIds) ? [...segment.alternateStreetIds] : [];
@@ -1555,33 +1559,50 @@ Version 2026.10.06.02:
         }),
       );
 
-      // Listen for roads layer visibility changes via DOM observation
-      // (SDK event 'wme-layer-checkbox-toggled' is not reliably firing in this version)
-      const observeRoadsLayerCheckbox = () => {
+      // Sync highlight layer with Roads layer visibility via WME SDK events
+      const syncRoadsLayerVisibility = async ({ layerName } = {}) => {
+        if (layerName && layerName !== 'roads') return;
         try {
-          const roadsCheckbox = document.getElementById('layer-switcher-item_road');
-          if (roadsCheckbox) {
-            const isVisible = roadsCheckbox.hasAttribute('checked');
-            if (isVisible !== roadsLayerVisible) {
-              console.log(`${scriptName}: Roads layer visibility changed - visible: ${isVisible}`);
-              roadsLayerVisible = isVisible;
-              if (!roadsLayerVisible) {
-                sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
-                console.log(`${scriptName}: Roads layer hidden, highlight layer cleared`);
-              } else if (previewEnabled) {
-                highlightSegments();
-                console.log(`${scriptName}: Roads layer visible, highlight restored`);
-              }
+          const isVisible =
+            typeof sdk.LayerSwitcher?.getWMELayerVisibility === 'function'
+              ? await sdk.LayerSwitcher.getWMELayerVisibility({ layerName: 'roads' })
+              : await sdk.Map.isLayerVisible({ layerName: 'roads' });
+          if (isVisible !== roadsLayerVisible) {
+            console.log(`${scriptName}: Roads layer visibility changed - visible: ${isVisible}`);
+            roadsLayerVisible = isVisible;
+            if (!roadsLayerVisible) {
+              await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+              console.log(`${scriptName}: Roads layer hidden, highlight layer cleared`);
+            } else if (previewEnabled) {
+              await highlightSegments();
+              console.log(`${scriptName}: Roads layer visible, highlight restored`);
             }
           }
         } catch (error) {
-          console.error(`${scriptName}: Error checking roads layer checkbox:`, error);
+          console.error(`${scriptName}: Error checking roads layer visibility:`, error);
         }
       };
 
-      // Poll DOM for roads layer checkbox changes every 200ms
-      const domCheckInterval = setInterval(observeRoadsLayerCheckbox, 200);
-      eventSubscriptions.push(() => clearInterval(domCheckInterval));
+      try {
+        sdk.Events.trackLayerEvents({ layerName: 'roads' });
+        eventSubscriptions.push(() => {
+          try {
+            sdk.Events.stopLayerEventsTracking({ layerName: 'roads' });
+          } catch (err) {
+            // Ignore if tracking was already stopped
+          }
+        });
+      } catch (error) {
+        console.warn(`${scriptName}: Could not track roads layer events:`, error);
+      }
+
+      eventSubscriptions.push(
+        sdk.Events.on({
+          eventName: 'wme-layer-visibility-changed',
+          eventHandler: syncRoadsLayerVisibility,
+        }),
+      );
+      await syncRoadsLayerVisibility();
       console.log(`${scriptName}: Roads layer visibility sync enabled`);
 
       // Initial scan
@@ -1605,10 +1626,12 @@ Version 2026.10.06.02:
       clearTimeout(scanTimeout);
     }
 
-    // Unsubscribe from all events
+    // Unsubscribe from all events and clean up intervals
     eventSubscriptions.forEach((subscription) => {
       try {
-        if (subscription && typeof subscription.unsubscribe === 'function') {
+        if (typeof subscription === 'function') {
+          subscription();
+        } else if (subscription && typeof subscription.unsubscribe === 'function') {
           subscription.unsubscribe();
         }
       } catch (err) {
@@ -1647,12 +1670,12 @@ Version 2026.10.06.02:
    * Uses Turf (bundled via @require; WME also bundles Turf natively).
    * Same approach as WME Locksmith: booleanIntersects vs bboxPolygon(extent).
    */
-  function onScreen(geometry) {
+  function onScreen(geometry, extentPoly = null) {
     if (!geometry) return false;
-    const extent = currentMapExtent || (sdk?.Map?.getMapExtent ? sdk.Map.getMapExtent() : null);
-    if (!extent) return false;
+    const poly = extentPoly || (currentMapExtent ? turf.bboxPolygon(currentMapExtent) : null);
+    if (!poly) return false;
     try {
-      return turf.booleanIntersects(geometry, turf.bboxPolygon(extent));
+      return turf.booleanIntersects(geometry, poly);
     } catch (e) {
       console.warn(`${scriptName}: onScreen turf error:`, e);
       return false;
@@ -1663,11 +1686,11 @@ Version 2026.10.06.02:
    * Get current user's username
    * Uses WME SDK State.getUserInfo() which replaces legacy W.loginManager
    */
-  function getCurrentUsername() {
+  async function getCurrentUsername() {
     try {
       // SDK method: wmeSDK.State.getUserInfo() returns { rank, userName, id, ... }
       if (sdk?.State?.getUserInfo) {
-        const userInfo = sdk.State.getUserInfo();
+        const userInfo = await sdk.State.getUserInfo();
         return userInfo?.userName || null;
       }
     } catch (err) {
@@ -1688,7 +1711,7 @@ Version 2026.10.06.02:
     isScanning = true;
     try {
       // Get current map extent
-      currentMapExtent = sdk.Map.getMapExtent();
+      currentMapExtent = await sdk.Map.getMapExtent();
 
       if (!currentMapExtent) {
         throw new Error('Unable to get map extent');
@@ -1698,10 +1721,14 @@ Version 2026.10.06.02:
       updateProgress(true, 1);
 
       scannedSegments = [];
-      const segments = sdk.DataModel.Segments.getAll();
-      const onScreenSegments = segments.filter((segment) => onScreen(segment.geometry));
+      const segments = await sdk.DataModel.Segments.getAll();
+      const extentPoly = turf.bboxPolygon(currentMapExtent);
+      const onScreenSegments = segments.filter((segment) => onScreen(segment.geometry, extentPoly));
 
       console.log(`${scriptName}: Scanning ${onScreenSegments.length} on-screen segments...`);
+
+      const currentUser = await getCurrentUsername();
+      const isExceptionUser = currentUser === 'kid4rm90s';
 
       let processedCount = 0;
       let editableCount = 0;
@@ -1711,14 +1738,12 @@ Version 2026.10.06.02:
         processedCount++;
 
         // Check if segment is editable
-        const currentUser = getCurrentUsername();
-        const isExceptionUser = currentUser === 'kid4rm90s';
         if (
           !isExceptionUser &&
-          !sdk.DataModel.Segments.hasPermissions({
+          !(await sdk.DataModel.Segments.hasPermissions({
             permission: 'EDIT_PROPERTIES',
             segmentId: segment.id,
-          })
+          }))
         ) {
           continue;
         }
@@ -1732,7 +1757,7 @@ Version 2026.10.06.02:
 
         if (segment.primaryStreetId) {
           try {
-            const primaryStreet = sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
+            const primaryStreet = await sdk.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
             if (primaryStreet?.name) {
               primaryStreetName = primaryStreet.name;
 
@@ -1753,9 +1778,10 @@ Version 2026.10.06.02:
 
         // Check alternate street names
         if (segment.alternateStreetIds && segment.alternateStreetIds.length > 0) {
-          segment.alternateStreetIds.forEach((streetId, index) => {
+          for (let index = 0; index < segment.alternateStreetIds.length; index++) {
+            const streetId = segment.alternateStreetIds[index];
             try {
-              const altStreet = sdk.DataModel.Streets.getById({ streetId });
+              const altStreet = await sdk.DataModel.Streets.getById({ streetId });
               if (altStreet?.name) {
                 altStreetNames.push(altStreet.name);
 
@@ -1773,7 +1799,7 @@ Version 2026.10.06.02:
             } catch (err) {
               console.warn(`${scriptName}: Error getting alt street ${streetId}:`, err);
             }
-          });
+          }
         }
 
         if (issues.length > 0) {
@@ -1800,12 +1826,12 @@ Version 2026.10.06.02:
       // Update UI
       updateProgress(false);
       updateScanCounter(totalCount);
-      displayResults();
+      await displayResults();
       updateAlertBadge();
 
       // Highlight segments if preview is enabled
       if (previewEnabled) {
-        highlightSegments();
+        await highlightSegments();
       }
     } catch (error) {
       console.error(`${scriptName}: Error scanning road names:`, error);
@@ -2038,7 +2064,7 @@ Version 2026.10.06.02:
   /**
    * Display scan results in the sidebar
    */
-  function displayResults() {
+  async function displayResults() {
     const resultsContainer = cachedElements.resultsContainer;
     const fixAllButton = cachedElements.fixAllButton;
 
@@ -2053,6 +2079,11 @@ Version 2026.10.06.02:
     }
 
     if (fixAllButton) fixAllButton.disabled = false;
+
+    if (!cachedRoadTypesMap) {
+      const roadTypes = await sdk.DataModel.Segments.getRoadTypes();
+      cachedRoadTypesMap = new Map(roadTypes.map((rt) => [rt.id, rt.localizedName]));
+    }
 
     // Add header showing what issues are being displayed
     const headerDiv = document.createElement('div');
@@ -2109,8 +2140,7 @@ Version 2026.10.06.02:
 
       const roadType = document.createElement('span');
       roadType.className = 'rnh-road-type';
-      const roadTypeObj = sdk.DataModel.Segments.getRoadTypes().find((rt) => rt.id === segment.roadType);
-      roadType.textContent = roadTypeObj ? roadTypeObj.localizedName : 'Unknown';
+      roadType.textContent = cachedRoadTypesMap.get(segment.roadType) || 'Unknown';
 
       header.appendChild(segmentId);
       header.appendChild(roadType);
@@ -2175,7 +2205,7 @@ Version 2026.10.06.02:
 
   async function selectSegment(segmentId) {
     try {
-      const segment = sdk.DataModel.Segments.getById({ segmentId: segmentId });
+      const segment = await sdk.DataModel.Segments.getById({ segmentId: segmentId });
       if (!segment) {
         console.warn(`${scriptName}: Segment ${segmentId} not found`);
         WazeToastr.Alerts.info(scriptName, `Segment ${segmentId} not found. It may have been deleted.`);
@@ -2183,7 +2213,7 @@ Version 2026.10.06.02:
       }
 
       // First, select the segment in WME
-      sdk.Editing.setSelection({ selection: { ids: [segmentId], objectType: 'segment' } });
+      await sdk.Editing.setSelection({ selection: { ids: [segmentId], objectType: 'segment' } });
 
       // Then try to center the map on it
       if (!segment.geometry || !segment.geometry.coordinates) {
@@ -2191,43 +2221,22 @@ Version 2026.10.06.02:
         return;
       }
 
-      // Calculate center of segment geometry
-      if (segment.geometry.type === 'LineString' && segment.geometry.coordinates.length > 0) {
+      if (typeof sdk.Map?.centerMapOnGeometry === 'function') {
+        await sdk.Map.centerMapOnGeometry({ geometry: segment.geometry });
+      } else if (segment.geometry.type === 'LineString' && segment.geometry.coordinates.length > 0) {
         const coords = segment.geometry.coordinates;
-
-        // Validate the coordinates array
-        if (!coords || coords.length === 0) {
-          console.warn(`${scriptName}: Segment ${segmentId} has empty coordinates array`);
-          return;
+        const centerPoint = coords[Math.floor(coords.length / 2)];
+        const lon = Number(centerPoint?.[0]);
+        const lat = Number(centerPoint?.[1]);
+        if (!isNaN(lon) && !isNaN(lat)) {
+          await sdk.Map.setMapCenter({ lonLat: { lon, lat } });
         }
+      }
 
-        const midIndex = Math.floor(coords.length / 2);
-        const centerPoint = coords[midIndex];
-
-        // Validate coordinates
-        if (!centerPoint || !Array.isArray(centerPoint) || centerPoint.length < 2) {
-          console.error(`${scriptName}: Invalid coordinate format for segment ${segmentId}:`, centerPoint);
-          return;
-        }
-
-        // Ensure coordinates are numbers (geometry coordinates might be strings)
-        const lon = Number(centerPoint[0]);
-        const lat = Number(centerPoint[1]);
-
-        // Validate lon/lat are valid numbers
-        if (isNaN(lon) || isNaN(lat)) {
-          console.error(`${scriptName}: Invalid lon/lat values for segment ${segmentId}: lon=${centerPoint[0]}, lat=${centerPoint[1]}`);
-          return;
-        }
-
-        console.log(`${scriptName}: Centering map on segment ${segmentId} at [${lon}, ${lat}]`);
-        sdk.Map.setMapCenter({ lonLat: { lon, lat } });
-
-        // Zoom to a good level to see the segment
-        const currentZoom = sdk.Map.getZoomLevel();
-        if (currentZoom < 4) {
-          sdk.Map.setZoomLevel({ zoomLevel: 4 });
-        }
+      // Zoom to a good level to see the segment
+      const currentZoom = await sdk.Map.getZoomLevel();
+      if (currentZoom < 4) {
+        await sdk.Map.setZoomLevel({ zoomLevel: 4 });
       }
     } catch (error) {
       console.error(`${scriptName}: Error selecting segment ${segmentId}:`, error);
@@ -2242,10 +2251,15 @@ Version 2026.10.06.02:
    */
   async function fixSegmentNames(segment, issueTypeFilter = null) {
     try {
+      if (typeof sdk.Editing?.isEditingAllowed === 'function' && !(await sdk.Editing.isEditingAllowed())) {
+        WazeToastr.Alerts.warning(scriptName, 'Editing is currently not allowed in WME.');
+        return;
+      }
+
       // Get the current city from the segment's existing streets (preserve city)
-      const getCityForStreet = (streetId) => {
+      const getCityForStreet = async (streetId) => {
         if (!streetId) return null;
-        const street = sdk.DataModel.Streets.getById({ streetId });
+        const street = await sdk.DataModel.Streets.getById({ streetId });
         return street && street.cityId ? street.cityId : null;
       };
 
@@ -2259,23 +2273,23 @@ Version 2026.10.06.02:
         : segment.issues;
 
       // Process each issue
-      issuesToProcess.forEach((issue) => {
+      for (const issue of issuesToProcess) {
         if (issue.type === 'primary') {
           // Get the city from current primary street to preserve it
-          const cityId = getCityForStreet(segment.primaryStreetId);
+          const cityId = await getCityForStreet(segment.primaryStreetId);
           if (!cityId) {
             console.warn(`${scriptName}: Cannot determine city for primary street, skipping`);
-            return;
+            continue;
           }
 
           // Get or create street with suggested name in the same city
-          let street = sdk.DataModel.Streets.getStreet({
+          let street = await sdk.DataModel.Streets.getStreet({
             cityId: cityId,
             streetName: issue.suggested,
           });
 
           if (!street) {
-            street = sdk.DataModel.Streets.addStreet({
+            street = await sdk.DataModel.Streets.addStreet({
               streetName: issue.suggested,
               cityId: cityId,
             });
@@ -2287,20 +2301,20 @@ Version 2026.10.06.02:
         } else if (issue.type === 'alt') {
           // Get the city from current alt street to preserve it
           const currentAltStreetId = segment.alternateStreetIds[issue.index];
-          const cityId = getCityForStreet(currentAltStreetId);
+          const cityId = await getCityForStreet(currentAltStreetId);
           if (!cityId) {
             console.warn(`${scriptName}: Cannot determine city for alt street ${issue.index}, skipping`);
-            return;
+            continue;
           }
 
           // Get or create alt street with suggested name in the same city
-          let altStreet = sdk.DataModel.Streets.getStreet({
+          let altStreet = await sdk.DataModel.Streets.getStreet({
             cityId: cityId,
             streetName: issue.suggested,
           });
 
           if (!altStreet) {
-            altStreet = sdk.DataModel.Streets.addStreet({
+            altStreet = await sdk.DataModel.Streets.addStreet({
               streetName: issue.suggested,
               cityId: cityId,
             });
@@ -2310,7 +2324,7 @@ Version 2026.10.06.02:
           hasChanges = true;
           console.log(`${scriptName}: Alt street ${issue.index} "${issue.current}" → "${issue.suggested}" (ID: ${altStreet.id})`);
         }
-      });
+      }
 
       // Only update if there are changes
       if (hasChanges) {
@@ -2344,7 +2358,7 @@ Version 2026.10.06.02:
 
       // Clear highlight and rescan after update
       if (previewEnabled) {
-        sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+        await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
       }
       setTimeout(() => debouncedScan(), RESCAN_DELAY_AFTER_FIX);
     } catch (error) {
@@ -2360,6 +2374,10 @@ Version 2026.10.06.02:
     const fixAllButton = cachedElements.fixAllButton;
 
     try {
+      if (typeof sdk.Editing?.isEditingAllowed === 'function' && !(await sdk.Editing.isEditingAllowed())) {
+        WazeToastr.Alerts.warning(scriptName, 'Editing is currently not allowed in WME.');
+        return;
+      }
       // Determine which issue types to fix based on preview settings
       let issueTypeFilter = ['primary']; // Always fix primary by default
       let fixMessage = '';
@@ -2432,9 +2450,9 @@ Version 2026.10.06.02:
   /**
    * Initialize the highlight layer for previewing segments
    */
-  function initLayer() {
+  async function initLayer() {
     try {
-      sdk.Map.addLayer({
+      await sdk.Map.addLayer({
         layerName: LAYER_NAME,
         styleContext: {
           getStrokeColor: () => highlightStyle.color,
@@ -2450,20 +2468,25 @@ Version 2026.10.06.02:
         ],
       });
 
-      const zIndex = sdk.Map.getLayerZIndex({ layerName: 'roads' }) - 3;
-      sdk.Map.setLayerZIndex({ layerName: LAYER_NAME, zIndex });
-      sdk.Map.setLayerOpacity({ layerName: LAYER_NAME, opacity: 0.6 });
+      const zIndex = (await sdk.Map.getLayerZIndex({ layerName: 'roads' })) - 3;
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_NAME, zIndex });
+      await sdk.Map.setLayerOpacity({ layerName: LAYER_NAME, opacity: 0.6 });
 
       // HACK to prevent layer z-index from drifting above roads layer
-      const checkLayerZIndex = () => {
-        const currentZIndex = sdk.Map.getLayerZIndex({ layerName: LAYER_NAME });
-        if (currentZIndex !== zIndex) {
-          sdk.Map.setLayerZIndex({ layerName: LAYER_NAME, zIndex });
+      const checkLayerZIndex = async () => {
+        try {
+          const currentZIndex = await sdk.Map.getLayerZIndex({ layerName: LAYER_NAME });
+          if (currentZIndex !== zIndex) {
+            await sdk.Map.setLayerZIndex({ layerName: LAYER_NAME, zIndex });
+          }
+        } catch (err) {
+          // Ignore transient errors during layer updates/unload
         }
       };
-      setInterval(() => {
+      const zIndexInterval = setInterval(() => {
         checkLayerZIndex();
       }, 100);
+      eventSubscriptions.push(() => clearInterval(zIndexInterval));
       // END HACK
 
       console.log(`${scriptName}: Highlight layer initialized with color ${highlightStyle.color}`);
@@ -2476,23 +2499,23 @@ Version 2026.10.06.02:
    * Highlight a single segment on hover
    * @param {number} segmentId - Segment ID to highlight
    */
-  function highlightSegmentOnHover(segmentId) {
+  async function highlightSegmentOnHover(segmentId) {
     try {
       if (!roadsLayerVisible) return;
 
-      const segment = sdk.DataModel.Segments.getById({ segmentId });
+      const segment = await sdk.DataModel.Segments.getById({ segmentId });
       if (!segment || !segment.geometry) return;
 
       const features = [
         {
           type: 'Feature',
-          id: 0,
+          id: segment.id,
           geometry: segment.geometry,
         },
       ];
 
-      sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
-      sdk.Map.addFeaturesToLayer({ layerName: LAYER_NAME, features });
+      await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+      await sdk.Map.addFeaturesToLayer({ layerName: LAYER_NAME, features });
     } catch (error) {
       console.error(`${scriptName}: Error highlighting segment on hover:`, error);
     }
@@ -2501,23 +2524,23 @@ Version 2026.10.06.02:
   /**
    * Clear hover highlight and restore preview highlights if enabled
    */
-  function clearHoverHighlight() {
+  async function clearHoverHighlight() {
     if (previewEnabled && roadsLayerVisible) {
       // Restore all highlights if preview is enabled and roads are visible
-      highlightSegments();
+      await highlightSegments();
     } else {
       // Clear all highlights
-      sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+      await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
     }
   }
 
   /**
    * Highlight segments with issues on the map
    */
-  function highlightSegments() {
+  async function highlightSegments() {
     try {
       if (!previewEnabled || !roadsLayerVisible) {
-        sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+        await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
         return;
       }
 
@@ -2540,17 +2563,21 @@ Version 2026.10.06.02:
         return false;
       });
 
-      const features = segmentsToHighlight.map((segment) => {
-        const seg = sdk.DataModel.Segments.getById({ segmentId: segment.id });
-        return {
+      const resolvedSegments = await Promise.all(
+        segmentsToHighlight.map((segment) => sdk.DataModel.Segments.getById({ segmentId: segment.id })),
+      );
+      const features = resolvedSegments
+        .filter((seg) => seg && seg.geometry)
+        .map((seg) => ({
           type: 'Feature',
-          id: 0,
+          id: seg.id,
           geometry: seg.geometry,
-        };
-      });
+        }));
 
-      sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
-      sdk.Map.addFeaturesToLayer({ layerName: LAYER_NAME, features });
+      await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+      if (features.length > 0) {
+        await sdk.Map.addFeaturesToLayer({ layerName: LAYER_NAME, features });
+      }
 
       console.log(`${scriptName}: Highlighted ${features.length} segments (preview=${previewEnabled}, altNames=${previewAltNamesEnabled})`);
     } catch (error) {
@@ -2561,7 +2588,7 @@ Version 2026.10.06.02:
   /**
    * Handle preview checkbox change
    */
-  function onPreviewChanged(event) {
+  async function onPreviewChanged(event) {
     previewEnabled = event.target.checked;
     localStorage.setItem('wme-rnh-preview-enabled', previewEnabled);
     console.log(`${scriptName}: Preview ${previewEnabled ? 'enabled' : 'disabled'}`);
@@ -2579,16 +2606,16 @@ Version 2026.10.06.02:
     }
 
     if (previewEnabled && roadsLayerVisible) {
-      highlightSegments();
+      await highlightSegments();
     } else {
-      sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+      await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
     }
   }
 
   /**
    * Handle preview alternative names checkbox change
    */
-  function onPreviewAltNamesChanged(event) {
+  async function onPreviewAltNamesChanged(event) {
     previewAltNamesEnabled = event.target.checked;
     const localStorageKey = `wme-rnh-preview-alt-names-enabled-${detectedCountryCode}`;
     localStorage.setItem(localStorageKey, previewAltNamesEnabled);
@@ -2596,8 +2623,8 @@ Version 2026.10.06.02:
 
     // Refresh highlights and results when this setting changes
     if (previewEnabled) {
-      highlightSegments();
-      displayResults(); // Update results display to show/hide alt name issues
+      await highlightSegments();
+      await displayResults(); // Update results display to show/hide alt name issues
     }
   }
 
@@ -2624,41 +2651,50 @@ Version 2026.10.06.02:
    */
   function setupCountryChangeListener() {
     let previousCountryCode = activeCountryCode;
-    sdk.Events.on({
-      eventName: 'wme-map-move-end',
-      eventHandler: async () => {
-        try {
-          detectCountryFromSDK();  // Updates activeCountryCode, variables, sidebar & toast
-          if (activeCountryCode !== previousCountryCode) {
-            console.log(`[WMERNH] Country changed from "${previousCountryCode}" to "${activeCountryCode}", reloading data...`);
-            previousCountryCode = activeCountryCode;
-            await loadCountryData();
+    eventSubscriptions.push(
+      sdk.Events.on({
+        eventName: 'wme-map-move-end',
+        eventHandler: async () => {
+          try {
+            await detectCountryFromSDK();  // Updates activeCountryCode, variables, sidebar & toast
+            if (activeCountryCode !== previousCountryCode) {
+              console.log(`[WMERNH] Country changed from "${previousCountryCode}" to "${activeCountryCode}", reloading data...`);
+              previousCountryCode = activeCountryCode;
+              await loadCountryData();
+            }
+          } catch (e) {
+            console.warn('[WMERNH] Error checking for country change:', e);
           }
-        } catch (e) {
-          console.warn('[WMERNH] Error checking for country change:', e);
         }
-      }
-    });
+      }),
+    );
   }
 
   async function wmernh_bootstrap() {
-    const wmeSdk = getWmeSdk({ scriptId: `${SCRIPT_ID}`, scriptName: `${scriptName}` });
+    const wmeSdk = getWmeSdk({ scriptId: `${SCRIPT_ID}`, scriptName: `${scriptName}`, mode: 'async' });
     sdk = wmeSdk;
-    sdk.Events.once({ eventName: 'wme-ready' }).then(async () => {
-      initLayer();
+    const onWmeReady = async () => {
+      await initLayer();
       scriptupdatemonitor();
       await loadCountryData();
       wmernh_init();
       setupCountryChangeListener();
-    });
+    };
+    if (await sdk.State.isReady()) {
+      await onWmeReady();
+    } else {
+      await sdk.Events.once({ eventName: 'wme-ready' });
+      await onWmeReady();
+    }
   }
 
   function waitForWME() {
-    if (!unsafeWindow.SDK_INITIALIZED) {
+    const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    if (!win.SDK_INITIALIZED) {
       setTimeout(waitForWME, 500);
       return;
     }
-    unsafeWindow.SDK_INITIALIZED.then(wmernh_bootstrap);
+    win.SDK_INITIALIZED.then(wmernh_bootstrap);
     console.log(`${scriptName}, Version: ${scriptVersion} - Initialized successfully with WME SDK`);
   }
   waitForWME();
@@ -2685,6 +2721,21 @@ Version 2026.10.06.02:
   }
   /*
 Changelog:
+Version 2026.12.13.01:
+<strong>New Features & Fixes:</strong><br>
+- Migrated WME SDK initialization to async mode (mode: 'async') and awaited all SDK data/map/editing calls.<br>
+- Replaced 200ms DOM polling for Roads layer visibility with SDK trackLayerEvents, wme-layer-visibility-changed, and LayerSwitcher.getWMELayerVisibility.<br>
+- Guarded startup with sdk.State.isReady() and mutations with sdk.Editing.isEditingAllowed().<br>
+- Fixed event/timer unsubscription in cleanup(), unique feature IDs in highlight layer, road type caching, and undeclared btnLabel.<br>
+- Simplified segment centering using sdk.Map.centerMapOnGeometry().<br>
+Version 2026.10.06.02:
+<strong>New Features & Fixes:</strong><br>
+- Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
+- Fixed segments being missed after panning/zooming: the scan now re-runs once WME finishes loading the new area's data, so all on-screen segments are checked. <br>
+- Improved on-screen segment detection with Turf so long roads that cross the viewport at low zoom levels are no longer skipped. <br>
+- preserve-case lookup now tries an exact-case match first (so a→a, A→A, e→e, E→E), with the old case-insensitive behavior as fallback for single-casing entries like de <br>
+- Fixed issue where typed primary name is missing when translation button is clicked, causing name null error <br>
+- Various bug fixes and improvements.<br>
 Version 2026.08.04.02:
 <strong>New Features & Fixes:</strong><br>
 - Added a floating ⚠️ alert badge below the Settings item that appears when road name issues are found (with a count) and hides when the view is clean; clicking it opens the RNH tab. <br>
