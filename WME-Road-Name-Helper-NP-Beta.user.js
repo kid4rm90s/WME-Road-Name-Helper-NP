@@ -639,7 +639,7 @@ Version 2026.12.14.01:
       '.wme-rnh-panel button.wme-btn-primary:hover:not(:disabled) { background: var(--primary_variant, #0052a3); }',
 
       /* Results list & banners */
-      '.wme-rnh-panel .rnh-results { max-height: 480px; overflow-y: auto; }',
+      '.wme-rnh-panel .rnh-results { max-height: 550px; overflow-y: auto; }',
       '.wme-rnh-panel .rnh-results-banner { padding: 6px 8px; margin-bottom: 8px; border-radius: 4px; border-left: 3px solid #29B6F6; background: var(--surface_default, #f8f9fa); color: var(--content_p2, #5f6368); font-size: 11px; font-weight: 600; }',
       '.wme-rnh-panel .rnh-results-warning { padding: 6px 8px; margin-bottom: 8px; border-radius: 4px; border: 1px solid #b26a00; background: var(--surface_default, #f8f9fa); color: #b26a00; font-size: 11px; text-align: center; }',
       '.wme-rnh-panel .rnh-results-error { padding: 14px 8px; text-align: center; color: #D32F2F; font-size: 11px; font-weight: 600; }',
